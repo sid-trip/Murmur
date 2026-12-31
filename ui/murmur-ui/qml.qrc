@@ -1,0 +1,7 @@
+<RCC>
+    <qresource prefix="/">
+        <file>qml/Main.qml</file>
+        <file>shaders/pill.vert.qsb</file>
+        <file>shaders/pill.frag.qsb</file>
+    </qresource>
+</RCC>
