@@ -1,0 +1,14 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Murmur"
+            }
+        ],
+        "Category": "Appearance",
+        "Description": "Clear Snell's-law liquid-glass refraction with chromatic dispersion for the Murmur Dynamic Island pill",
+        "EnabledByDefault": true,
+        "License": "GPL-2.0-or-later",
+        "Name": "Murmur Liquid Glass"
+    }
+}
