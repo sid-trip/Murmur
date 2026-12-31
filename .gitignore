@@ -1,0 +1,19 @@
+# Rust
+daemon/target/
+
+# CMake / KWin build & stage
+ui/murmur_glass/build/
+ui/murmur_glass/stage/
+
+# Qt6 / qmake generated files
+ui/murmur-ui/Makefile
+ui/murmur-ui/.qmake.stash
+ui/murmur-ui/murmur-ui
+ui/murmur-ui/*.o
+ui/murmur-ui/moc_*
+ui/murmur-ui/qrc_*.cpp
+ui/murmur-ui/shaders/*.qsb
+
+# Generic editor / OS noise
+*.swp
+.DS_Store
