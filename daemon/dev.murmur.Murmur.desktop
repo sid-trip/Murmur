@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Murmur
+Comment=Local Wayland voice-to-text dictation daemon
+Exec=murmurd
+Icon=audio-input-microphone
+Terminal=false
+Categories=Utility;AudioVideo;
+NoDisplay=true
+X-KDE-Wayland-Interfaces=org_kde_plasma_window_management

@@ -1,0 +1,30 @@
+[package]
+name = "murmur-daemon"
+version = "0.1.0"
+edition = "2024"
+default-run = "murmurd"
+
+[[bin]]
+name = "murmurd"
+path = "src/main.rs"
+
+[[bin]]
+name = "murmur"
+path = "src/bin/murmur.rs"
+
+[dependencies]
+anyhow = "1.0"
+ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "global_shortcuts", "remote_desktop", "screencast"] }
+cpal = { version = "0.18.2", features = ["pipewire"] }
+futures-util = "0.3"
+ort = "=2.0.0-rc.14"
+reis = { version = "0.7.1", features = ["tokio"] }
+ringbuf = "0.6.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
+xkbcommon = "0.9.0"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
