@@ -23,10 +23,10 @@ Two long-lived processes plus an optional KWin refraction plugin, communicating 
 - **Audio capture**: `cpal = { version = "0.18.2", features = ["pipewire"] }` (system `libpipewire-0.3`, `libspa-0.2`, `libclang.so.23.1.7` all present) -> `48kHz 2ch` to `16kHz` mono `f32` via lock-free SPSC `ringbuf`.
 - **AGC + soft limiter**: Target `-18 dBFS` RMS (active only above `-50 dBFS` noise floor), max `+20 dB` gain, `50 ms` attack / `400 ms` release, `tanh` soft limiter at `-1.0 dBFS`. Fixes measured `-35 dB` laptop mic drop-outs without clipping.
 - **State machine (UX #1)**:
-  1. **Hotkey #1 (`Idle -> Listening`)**: Opens pill immediately, starts `3.0s` `no_speech_timer` + `300 ms` pre-roll.
-  2. **3s silence cooldown**: If `3.0s` elapses without VAD speech trigger, emit `dismiss_drop` (`reason: "cooldown"`), inject nothing.
+  1. **Hotkey #1 (`Idle -> Listening`)**: Opens pill immediately, starts `3.0s` `no_speech_timer`, `400 ms` post-cue VAD blanking (ignores `start.wav` speaker echo), and `300 ms` pre-roll.
+  2. **3s silence cooldown**: If `3.0s` elapses without VAD speech trigger, emit `dismiss` (`animation: "fade"`, `reason: "cooldown"`), inject nothing.
   3. **Speech (`Listening -> Speaking`)**: Prepend `300 ms` pre-roll; stream RMS level to UI. Pause of `>= 500 ms` (when segment `>= 0.8s`, or forced clean cut at `12s`) commits chunk to `InferenceWorker`.
-  4. **Hotkey #2 (`Speaking -> Finalizing`)**: Stop capture immediately, flush remaining active segment (`>= 100 ms` / `1600` samples, zero-padded if short active speech), join `committed_chunks + tail` (`~150–450 ms` perceived latency), inject text, emit `dismiss_drop` (`reason: "done"`).
+  4. **Hotkey #2 (`Speaking -> Finalizing`)**: Stop capture immediately, flush remaining active segment (`>= 100 ms` / `1600` samples, zero-padded if short active speech), join `committed_chunks + tail` (`~150–450 ms` perceived latency), inject text, emit `dismiss` (`animation: "drop"`, `reason: "done"`).
 
 ---
 
@@ -35,29 +35,24 @@ Two long-lived processes plus an optional KWin refraction plugin, communicating 
 Zero missing system packages (`xdg-desktop-portal 1.22.2`, `xdg-desktop-portal-kde 6.8.4`, `libei 1.6.0`, `kglobalaccel`, `wl-clipboard 2.3.0` all installed).
 
 - **App identity**: Install `dev.murmur.Murmur.desktop` in `~/.local/share/applications/` so portals persist grants across restarts.
-- **Global Hotkeys**: `ashpd::desktop::global_shortcuts` (`GlobalShortcuts` v2; call `ListShortcuts` before `BindShortcuts` to avoid re-opening the KDE dialog on startup), plus `murmur toggle` CLI subcommand writing to `$XDG_RUNTIME_DIR/murmur.sock`.
-- **Text Injection**: `ashpd::desktop::remote_desktop` (`PersistMode::PersistUntilRevoked` + saved `restore_token` in `~/.local/state/murmur/remote_desktop_token`) + `reis` (`libei` client via `connect_to_eis()`).
-  - Stage 02 spike: verify `ei_keyboard` (EIS XKB keycodes) vs `ei_text.utf8` (`KWin::InputMethod::sendText`) / `ei_text.keysym` across Konsole, Kitty, Alacritty, Firefox, and Electron/XWayland. Keep `uinput` or `wl-copy` (`ext_data_control_manager_v1`) only as explicit fallback.
+- **Global Hotkeys**: `ashpd::desktop::global_shortcuts` (`GlobalShortcuts` v2; call `BindShortcuts` unconditionally on startup with `preferred_trigger("CTRL+ALT+space")` so `xdg-desktop-portal-kde` activates saved `kglobalaccel` bindings across reboots without popping a dialog when already bound), plus `murmur toggle` CLI subcommand writing to `$XDG_RUNTIME_DIR/murmur.sock`.
+- **Text Injection**: `ashpd::desktop::remote_desktop` (`PersistMode::ExplicitlyRevoked` + saved `restore_token` in `$XDG_STATE_HOME/murmur/remote_desktop_token`) + `reis` (`libei` client via `connect_to_eis()`), preferring `ei_text.utf8` with `ei_keyboard` XKB and `wl-copy` (`ext_data_control_manager_v1`) fallbacks.
 
 ---
 
 ## 4. Liquid-Glass Dynamic Island & Water-Drop UI (`murmur-ui`)
 
-All Qt6/LayerShell packages (`qt6 6.12.1`, `layer-shell-qt 6.8.4`, `/usr/lib/qt6/bin/qsb`) are installed; no `cmake` needed for `murmur-ui`.
+All Qt6/LayerShell/CMake packages (`qt6 6.12.1`, `layer-shell-qt 6.8.4`, `/usr/lib/qt6/bin/qsb`, `cmake 4.5.2`, `extra-cmake-modules`, `vulkan-headers`) are installed; `murmur-ui` builds via `qmake6` and `murmur_glass.so` builds via CMake.
 
-- **Layer-shell surface**: `org.kde.layershell` (`LayerOverlay`, `AnchorTop`, `KeyboardInteractivityNone`, `activateOnShow: false`, `scope: "murmur-pill"`). Transparent surface taller than resting pill (e.g., `120px` tall for a `44px` pill) with empty input mask so click-through works and water-drop exit never clips.
+- **Layer-shell surface**: `org.kde.layershell` (`LayerOverlay`, `AnchorTop`, `KeyboardInteractivityNone`, `activateOnShow: false`, `scope: "murmur-pill"`). Transparent surface taller than resting pill (`320x120` logical px for a `~44px` pill) with off-surface click-through `QRegion` mask so water-drop exit never clips.
 - **Clear warping glass (Locked: `murmur_glass.so` + `murmur-ui`)**:
-  - **Companion KWin Effect (`murmur_glass.so`)**: ~150-LOC `KWin::Effect` matching `scope == "murmur-pill"`. Blits background framebuffer (`GLFramebuffer::blitFromFramebuffer`) and runs a Snell's-law convex lens + subtle chromatic dispersion GLSL ES 3.20 shader (no Kawase blur). `murmur-ui` paints Fresnel rim highlights, audio-reactive wave, and the `.qsb` water-drop exit shader (`dropProgress` 0..1 gravity + pinch-off) on top. Requires `cmake` + `extra-cmake-modules` (`sudo pacman -S cmake extra-cmake-modules`); test first in nested `kwin_wayland`.
+  - **Companion KWin Effect (`murmur_glass.so`)**: `KWin::Effect` matching `scope == "murmur-pill"`. Blits background framebuffer (`GLFramebuffer::blitFromRenderTarget` / `blitFromFramebuffer`), draws the window into an offscreen FBO with identity `WindowPaintData`, and runs a Snell's-law convex lens + chromatic dispersion GLSL ES 3.20 shader using screen-space UV transforms and multi-ring `glassMask` silhouette normals (no Kawase blur). `murmur-ui` paints Fresnel rim highlights, audio-reactive wave, and the `.qsb` water-drop exit shader on top.
   - **Graceful Fallback**: `murmur-ui` still runs out-of-process with specular Fresnel glass + water-drop exit if `murmur_glass.so` is unloaded (e.g. after a Plasma update).
-- **Audio feedback (`< 1.0s`)**: Embedded/bundled `.wav` micro-sounds (`48kHz` PCM) — short notification-style start cue and fading water/air end cue — played asynchronously via `cpal` PipeWire output (or `/usr/bin/pw-play`) on `hotkey` start and `dismiss`.
+- **Audio feedback (`< 1.0s`)**: Bundled `assets/sounds/start.wav` (`0.240s`) and `assets/sounds/end.wav` (`0.720s`) (`48kHz` PCM) played asynchronously via `/usr/bin/pw-play` on `hotkey` start and completed dictation `dismiss`.
 
 ---
 
-## 5. Missing Packages & Stage 02 Validation Checklist
+## 5. System Dependencies & Build Status
 
-- **Missing for Core (`murmurd` + `murmur-ui`)**: **None.**
-- **Missing for locked KWin Effect (`murmur_glass.so`)**: `cmake`, `extra-cmake-modules`.
-- **Stage 02 early checks**:
-  1. Confirm `ort 2.0.0-rc.14` links cached `libonnxruntime.a` with `gcc 16` / `clang 23` (fallback: `load-dynamic`).
-  2. Confirm `cpal 0.18.2` PipeWire capture handles `echo_cancel_source` vs `HiFi__Mic1__source` cleanly.
-  3. Run 50-line `ashpd` + `reis` EIS typing test across Konsole, Firefox, and Electron/XWayland.
+- **Missing packages**: **None** (`cmake`, `extra-cmake-modules`, and `vulkan-headers` installed).
+- **Stage 02–04 status**: Implemented and verified in `daemon/`, `ui/`, and `run.sh`; see `stages/02_backend_daemon/output/backend-report.md`, `stages/03_liquid_glass_ui/output/ui-report.md`, and `stages/04_integration_qa/output/qa-report.md`.

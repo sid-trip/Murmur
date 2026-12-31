@@ -11,9 +11,9 @@ All implementation files reside under `/home/sky/Documents/CODE/Murmur/daemon/` 
 - [`daemon/src/bin/murmur.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/bin/murmur.rs) — lightweight `murmur <toggle|cancel|quit>` CLI client (`317K` release binary)
 - [`daemon/src/stt.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/stt.rs) — `ModelPaths::discover`, `ParakeetEngine` (`ort = "=2.0.0-rc.14"`), TDT greedy decoder, `format_sentencepiece`, `join_chunks`
 - [`daemon/src/audio.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/audio.rs) — `DownmixResampler`, `Agc`, `CaptureHandle` (`cpal` PipeWire + SPSC `ringbuf`), `play_sound_cue` (`pw-play`), `load_wav_mono_16k`
-- [`daemon/src/vad.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/vad.rs) — `VadStateMachine` (adaptive RMS/ZCR, `300 ms` pre-roll, `3.0 s` no-speech cooldown, `500 ms` pause / `12.0 s` cap chunking, `>= 100 ms` flush zero-padding)
+- [`daemon/src/vad.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/vad.rs) — `VadStateMachine` (adaptive RMS/ZCR, `400 ms` `CUE_BLANKING_FRAMES = 20` post-cue speaker-echo blanking, `300 ms` pre-roll, `3.0 s` no-speech cooldown, `500 ms` pause / `12.0 s` cap chunking, `>= 100 ms` flush zero-padding)
 - [`daemon/src/ipc.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/ipc.rs) — `$XDG_RUNTIME_DIR/murmur.sock` newline-delimited JSON server, `ClientCommand`, `DaemonEvent`, `EventBus`
-- [`daemon/src/portal.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/portal.rs) — `init_app_identity` (`register_host_app`), `spawn_global_shortcuts` (`GlobalShortcuts` v2 calling `list_shortcuts` before `bind_shortcuts`), `connect_remote_desktop_eis` (`PersistMode::ExplicitlyRevoked` + `$XDG_STATE_HOME/murmur/remote_desktop_token`)
+- [`daemon/src/portal.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/portal.rs) — `init_app_identity` (`register_host_app`), `spawn_global_shortcuts` (`GlobalShortcuts` v2 calling `bind_shortcuts` unconditionally with `CTRL+ALT+space` so `xdg-desktop-portal-kde` activates saved `KGlobalAccel` bindings across reboots without dialog), `connect_remote_desktop_eis` (`PersistMode::ExplicitlyRevoked` + `$XDG_STATE_HOME/murmur/remote_desktop_token`)
 - [`daemon/src/inject.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/inject.rs) — `TextInjector` (`reis = "0.7.1"` `tokio` actor preferring `ei_text.utf8`, falling back to `ei_keyboard` XKB keycode synthesis via `KeyLookup`, and `wl-copy` if portal EIS is unavailable)
 
 ## 2. Build & Binary Verification
@@ -26,13 +26,14 @@ All implementation files reside under `/home/sky/Documents/CODE/Murmur/daemon/` 
 
 ## 3. Unit Tests (`cargo test`)
 
-Executed after final edit (`13 passed; 0 failed; 0 ignored`):
+Executed after final edits (`14 passed; 0 failed; 0 ignored`):
 
 - `ipc::tests::deserialize_commands` — ok
 - `ipc::tests::serialize_contract_events` — ok
 - `audio::tests::resampler_48k_stereo_to_16k_mono` — ok
 - `audio::tests::resampler_44k1_mono_length` — ok
 - `audio::tests::agc_boosts_quiet_and_limits_loud` — ok
+- `vad::tests::cue_blanking_ignores_early_echo_and_preserves_3s_cooldown` — ok
 - `vad::tests::cooldown_after_3_seconds_silence` — ok
 - `vad::tests::speech_onset_prepends_preroll_and_commits_on_pause` — ok
 - `vad::tests::max_12s_cap_forces_commit` — ok

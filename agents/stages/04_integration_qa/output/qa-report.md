@@ -49,6 +49,10 @@ Previously, playing `start_01_warm_pop.wav` (`0.240s`) through the built-in lapt
 - Keeps `vad: false` and ignores onset detection, `preroll`, `active_segment`, and `noise_rms` updates during the first `400 ms` so start-cue speaker echo cannot trigger `Speaking` or pollute the speech buffer.
 - Still increments `listening_frames` toward `COOLDOWN_FRAMES = 150` (`3.0s`), preserving the exact `3.0s` auto-dismiss window (verified by unit test `vad::tests::cue_blanking_ignores_early_echo_and_preserves_3s_cooldown` — all `14` `murmurd` unit tests pass — and by the live real-speaker QA pass in §2.2).
 
+### 2.6 Post-QA Fixes Applied (`portal.rs`, `murmur_glass.cpp`, `Main.qml`, `pill.frag`)
+- **`Ctrl+Alt+Space` reboot activation (`daemon/src/portal.rs`)**: Removed the `list_shortcuts` skip in `run_global_shortcuts` so `bind_shortcuts` always runs on startup (`xdg-desktop-portal-kde`'s `loadActions()` does not call `KGlobalAccel::self()->setShortcut`, which left `/component/dev_murmur_Murmur` `isActive = false` after reboot). Verified `14 passed; 0 failed` (`cargo test`) and clean release build.
+- **KWin glass & QML animation fixes**: Fixed `murmur_glass.cpp` interior alpha hollowing, Y-axis normal/refraction sign flip, wave-alpha normal boiling, static ellipse cutoff, and double `WindowPaintData`, plus `Main.qml` / `pill.frag` smooth re-trigger, RMS envelope smoothing, and `uDrop` drain (see `stages/03_liquid_glass_ui/output/ui-report.md` §3).
+
 ---
 
 ## 3. Post-Processing Status
@@ -59,16 +63,18 @@ Previously, playing `start_01_warm_pop.wav` (`0.240s`) through the built-in lapt
 
 ## 4. Interactive Desktop Checklist (Requires Human Verification)
 
-1. **First-run KDE XDG Portal Consent**:
+1. **KDE XDG Portal Consent & Hotkey (`Ctrl+Alt+Space`)**:
    - Launch `./run.sh` from a desktop terminal and approve any first-run KDE `GlobalShortcuts` / `RemoteDesktop` portal dialog (`PersistMode::ExplicitlyRevoked` saves the RemoteDesktop restore token under `$XDG_STATE_HOME/murmur/remote_desktop_token`).
 2. **KWin Liquid-Glass Refraction Plugin (`murmur_glass.so`)**:
-   - [`ui/murmur_glass/build/bin/kwin/effects/plugins/murmur_glass.so`](file:///home/sky/Documents/CODE/Murmur/ui/murmur_glass/build/bin/kwin/effects/plugins/murmur_glass.so) is already compiled (`59K`) and only needs system-wide installation + KWin activation:
+   - [`ui/murmur_glass/build/bin/kwin/effects/plugins/murmur_glass.so`](file:///home/sky/Documents/CODE/Murmur/ui/murmur_glass/build/bin/kwin/effects/plugins/murmur_glass.so) is compiled (`59K`). Install/reinstall and reload the KWin effect:
      ```bash
      sudo cmake --install /home/sky/Documents/CODE/Murmur/ui/murmur_glass/build
+     qdbus6 org.kde.KWin /Effects org.kde.kwin.Effects.unloadEffect murmur_glass
+     qdbus6 org.kde.KWin /Effects org.kde.kwin.Effects.loadEffect murmur_glass
      ```
-   - Enable/reload the `murmur_glass` effect in KDE System Settings -> Desktop Effects (or reload KWin) and visually verify background refraction behind the top-center pill + water-drop exit animation.
+   - Visually verify background refraction behind the top-center pill + water-drop exit animation.
 3. **Live-Mic End-to-End Typing Matrix**:
-   - With `murmurd` + `murmur-ui` running, test hotkey start -> speech -> second-hotkey mid-sentence flush -> complete utterance drop-dismiss across:
+   - With `./run.sh` running, test `Ctrl+Alt+Space` start -> speech -> second-press mid-sentence flush -> complete utterance drop-dismiss across:
      - **Konsole** (native Wayland terminal)
      - **Firefox** (native Wayland browser URL bar & text area)
      - **Electron / Chromium** (e.g., VS Code / Discord / Brave, Wayland or XWayland)

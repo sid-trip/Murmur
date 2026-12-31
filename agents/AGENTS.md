@@ -20,3 +20,4 @@ All agent context lives under `agents/` using the 5-layer Interpretable Context 
 2. **Plain text handoffs**: Stages communicate through markdown/JSON files in `output/`. Do not advance past a stage until its output is reviewed.
 3. **Verify on target**: Hardware/compositor assumptions (`KDE Plasma Wayland`, `i5-1335U`, `pv2` ONNX) must be checked against `agents/_config/system-profile.md` or measured directly.
 4. **Keep it lean**: No speculative abstractions, unused config knobs, or framework bloat.
+5. **Commit as we go**: Commit logical changes cleanly on `master` as stages or fixes complete, keeping build artifacts excluded via `.gitignore`.

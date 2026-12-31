@@ -11,11 +11,12 @@
   3. Pressing the hotkey again while active stops transcription and **keeps/outputs whatever has already been transcribed** into the active focused app.
   4. **Dynamic Island HUD**: floating pill with a **clear liquid-glass finish** (not frosted blur) that warps/refracts the colors and background behind the pill via companion KWin effect (`murmur_glass.so`) + `layer-shell-qt` QML.
   5. **Exit animation**: when finished, the pill drops away like a drop of water.
-  6. **Audio cues (sub-1s, locked)**: `start_01_warm_pop.wav` (`0.240s`, `48000Hz`) on start; `end_02_warm_fade.wav` (`0.720s`, `48000Hz`) on end.
+  6. **Audio cues (sub-1s, locked)**: `assets/sounds/start.wav` (`start_01_warm_pop.wav`, `0.240s`, `48000Hz`) on start; `assets/sounds/end.wav` (`end_02_warm_fade.wav`, `0.720s`, `48000Hz`) on end.
+- **Global hotkey**: XDG `GlobalShortcuts` v2 (`toggle`, default `Ctrl+Alt+Space`, `bind_shortcuts` called unconditionally on startup so `kglobalaccel` activates saved bindings across reboots) + `murmur toggle` CLI over `$XDG_RUNTIME_DIR/murmur.sock`.
+- **Text injection**: `ashpd::desktop::remote_desktop` (`PersistMode::ExplicitlyRevoked` + restore token) + `reis` (`libei`), with `wl-copy` fallback.
+- **VAD & chunking**: Software AGC (`-18 dBFS` target, `tanh` limiter), `400 ms` post-cue VAD blanking (`CUE_BLANKING_FRAMES = 20`) to ignore speaker echo, `300 ms` pre-roll, `3.0s` silence cooldown, `500 ms` pause / `12.0s` cap chunking, and `>= 100 ms` zero-padded tail flush on 2nd hotkey.
 
-## Open Decisions (Not Locked Yet)
+## Deferred / Pending Interactive Verification
 
-- **Global hotkey + text injection on KDE Wayland**: Decide in Stage 02 spike among XDG GlobalShortcuts / `murmur toggle`, and `libei` (`ei_keyboard` vs `ei_text`).
-- **Streaming vs VAD-chunked `pv2`**: How partial words are buffered so stopping mid-utterance preserves already-spoken text with minimal latency.
-- **Post-processing**: Optional cleanup/formatting only if total post-processing latency stays within **2–3 seconds** (or faster).
-- **UI stacking details**: `layer-shell-qt` + `murmur_glass.so` build and shader tuning.
+- **Post-processing**: Optional local cleanup/formatting only if total post-processing latency stays within **2–3 seconds** (not implemented; deferred unless requested).
+- **Live desktop verification**: Interactive typing check across Konsole, Firefox, and Electron/XWayland, plus visual verification of the rebuilt `murmur_glass.so` after `sudo cmake --install`.

@@ -7,7 +7,7 @@
 - **RAM**: `15Gi` total.
 - **GPU**: `Intel(R) Iris(R) Xe Graphics (RPL-U)`, Mesa Vulkan `1.4.363` (no NVIDIA/CUDA).
 - **Mic**: `alsa_input.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Mic1__source`.
-- **Toolchains installed**: `rustc 1.99.0`, `cargo 1.99.0`, `qml6`, `qmake6`, `gcc`, `clang`, `pkg-config`, `ffmpeg`, `uv`, `Python 3.14.10` (`cmake` not installed).
+- **Toolchains installed**: `rustc 1.99.0`, `cargo 1.99.0`, `cmake 4.5.2`, `extra-cmake-modules` (`6.30.0`), `vulkan-headers` (`1.4.370`), `qml6`, `qmake6`, `gcc 16.2.1`, `clang 23.1.7`, `pkg-config`, `ffmpeg`, `uv`, `Python 3.14.10`.
 
 ## Audio Pipeline Requirement
 
@@ -21,9 +21,10 @@ On the `9.21s` clip, raw audio caused `pv2` to drop the second sentence, while `
 
 | Model | Clip | Raw (med) | +15dB (med) | Local load | RSS | Notes |
 |---|---|---|---|---|---|---|
-| `pv2` (`nemo-parakeet-tdt-0.6b-v2`) | `9.21s` | — | `0.407s` (`0.394s` min) | `0.70s` | `994 MB` | Raw dropped 2nd sentence; `+15dB` recovered full text |
-| `pv2` (`nemo-parakeet-tdt-0.6b-v2`) | `11.56s` | `0.651s` | `0.604s` | `1.42s` | `1209 MB` | Best casing & punctuation on both |
-| `pv2` (`nemo-parakeet-tdt-0.6b-v2`) | `12.58s` | `0.484s` | `0.567s` | `1.08s` | `1265 MB` | Clean `"UI"`, commas, `?`, zero post-processing |
+| `pv2` (`murmurd --smoke`, Rust `ort`) | `12.585s` | `0.506s` | — | `1.263s` | `1056 MB` | Live daemon idle `0.84s` load, `937 MB` RSS |
+| `pv2` (`nemo-parakeet-tdt-0.6b-v2`, Python) | `9.21s` | — | `0.407s` (`0.394s` min) | `0.70s` | `994 MB` | Raw dropped 2nd sentence; `+15dB` recovered full text |
+| `pv2` (`nemo-parakeet-tdt-0.6b-v2`, Python) | `11.56s` | `0.651s` | `0.604s` | `1.42s` | `1209 MB` | Best casing & punctuation on both |
+| `pv2` (`nemo-parakeet-tdt-0.6b-v2`, Python) | `12.58s` | `0.484s` | `0.567s` | `1.08s` | `1265 MB` | Clean `"UI"`, commas, `?`, zero post-processing |
 | `fw:tiny.en` | `11.56s` | `0.317s` | `0.317s` | `0.70s` | `413 MB` | Missed `"Siddhant"` on 1st clip (`"Siddharnt"`) |
 | `fw:base.en` | `11.56s` | `0.623s` | `0.607s` | `0.63s` | `519 MB` | Misheard `"your day"` as `"it day"` |
 | `fw:small.en` | `11.56s` | `1.559s` | `1.596s` | `0.99s` | `989 MB` | ~2.6x slower than `pv2` |

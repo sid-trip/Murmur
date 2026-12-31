@@ -13,10 +13,10 @@
 ### 1.2 `ui/murmur_glass/` (Companion KWin 6.8.4 Refraction Effect)
 - `ui/murmur_glass/CMakeLists.txt` — C++23 plugin target linking `KWin::kwin`, `Qt6::Core`, `Qt6::Gui`, `KF6::CoreAddons`, `KF6::ConfigCore`, installing to `kwin/effects/plugins`.
 - `ui/murmur_glass/metadata.json` — `KPlugin` metadata (`EnabledByDefault: true`, `GPL-2.0-or-later`).
-- `ui/murmur_glass/murmur_glass.h` / `murmur_glass.cpp` (51 + 310 LOC, including embedded GLSL ES 3.20 shaders) — `KWin::MurmurGlassEffect` (`KWIN_EFFECT_FACTORY_SUPPORTED`):
+- `ui/murmur_glass/murmur_glass.h` / `murmur_glass.cpp` — `KWin::MurmurGlassEffect` (`KWIN_EFFECT_FACTORY_SUPPORTED`):
   - Matches `scope == "murmur-pill"` via `effects->waylandDisplay()->findChild<LayerShellV1Interface *>()` (`surfaceCreated` + `aboutToBeDestroyed`), with `EffectWindow::windowClass()` fallback (`"murmur-ui"`).
   - Marks the window translucent in `prePaintWindow`.
-  - In `drawWindow`: blits the background behind the window via `GLFramebuffer::blitFromRenderTarget` (which delegates to `GLFramebuffer::blitFromFramebuffer` with `RenderViewport` transform/scale handling), renders the `murmur-ui` window into `m_fgFbo`, and composites a `#version 320 es` Snell's-law convex lens + RGB chromatic dispersion (`n ≈ 1.435 / 1.460 / 1.490`) pass masked by `fg.a >= 0.004` with 4-tap edge gradient normals so transparent pixels outside the pill or falling droplet remain untouched.
+  - In `drawWindow`: blits the background behind the window via `GLFramebuffer::blitFromRenderTarget` (`GLFramebuffer::blitFromFramebuffer`), renders the `murmur-ui` window into `m_fgFbo` with a fresh identity `WindowPaintData`, and composites a `#version 320 es` Snell's-law convex lens + RGB chromatic dispersion pass using screen-space UV transforms and multi-ring `glassMask` silhouette normals (details in §3).
 
 ---
 
