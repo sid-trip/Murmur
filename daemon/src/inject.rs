@@ -201,7 +201,7 @@ impl EisSession {
             .find(|d| d.resumed && d.device.interface::<ei::Text>().is_some())
         {
             let ei_text = dev.device.interface::<ei::Text>().unwrap();
-            dev.device.device().start_emulating(seq, serial);
+            dev.device.device().start_emulating(serial, seq);
             for chunk in utf8_chunks(text, 512) {
                 ei_text.utf8(chunk);
                 dev.device.device().frame(serial, now_micros());
@@ -219,7 +219,7 @@ impl EisSession {
         {
             let kb = dev.device.interface::<ei::Keyboard>().unwrap();
             let keymap = dev.keymap.as_ref().unwrap();
-            dev.device.device().start_emulating(seq, serial);
+            dev.device.device().start_emulating(serial, seq);
             type_with_xkb(dev.device.device(), &kb, keymap, text, serial);
             dev.device.device().stop_emulating(serial);
             self.conn.flush().map_err(|e| anyhow!("EIS flush failed: {e}"))?;
