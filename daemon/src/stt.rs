@@ -374,20 +374,132 @@ pub fn format_sentencepiece(token_ids: &[usize], vocab: &[String]) -> String {
     out.trim().to_string()
 }
 
-/// Joins committed chunks and optional tail transcript without duplicate spaces.
-pub fn join_chunks(chunks: &[String]) -> String {
-    let mut out = String::new();
-    for chunk in chunks {
-        let trimmed = chunk.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(trimmed);
+/// Incremental word-level LocalAgreement-2 tracker for one rolling audio window.
+#[derive(Default)]
+pub struct StreamAgreement {
+    prev_words: Vec<String>,
+    committed_stems: Vec<String>,
+    pub session_has_output: bool,
+}
+
+impl StreamAgreement {
+    pub fn reset_session(&mut self) {
+        self.reset_window();
+        self.session_has_output = false;
     }
-    out
+
+    pub fn reset_window(&mut self) {
+        self.prev_words.clear();
+        self.committed_stems.clear();
+    }
+
+    /// Compares `hyp_text` with the previous hypothesis (`Preview`) or flushes the remainder (`is_final_window`).
+    pub fn step(&mut self, hyp_text: &str, is_final_window: bool) -> Option<String> {
+        let curr_words: Vec<String> = hyp_text.split_whitespace().map(ToOwned::to_owned).collect();
+        if curr_words.is_empty() {
+            if is_final_window {
+                self.reset_window();
+            } else {
+                self.prev_words.clear();
+            }
+            return None;
+        }
+
+        let Some(start) = self.aligned_start(&curr_words, is_final_window) else {
+            if is_final_window {
+                self.reset_window();
+            } else {
+                self.prev_words = curr_words;
+            }
+            return None;
+        };
+
+        let end = if is_final_window {
+            curr_words.len()
+        } else {
+            // Hold back 2 trailing words so partial-clip trailing periods / contractions stabilize.
+            let max_safe = curr_words.len().saturating_sub(2);
+            let mut idx = start;
+            while idx < max_safe && idx < self.prev_words.len() && self.prev_words[idx] == curr_words[idx]
+            {
+                idx += 1;
+            }
+            idx
+        };
+
+        let out = if end > start {
+            let segment = curr_words[start..end].join(" ");
+            for w in &curr_words[start..end] {
+                self.committed_stems.push(word_stem(w));
+            }
+            let formatted = if self.session_has_output {
+                format!(" {segment}")
+            } else {
+                segment
+            };
+            self.session_has_output = true;
+            Some(formatted)
+        } else {
+            None
+        };
+
+        if is_final_window {
+            self.reset_window();
+        } else {
+            self.prev_words = curr_words;
+        }
+        out
+    }
+
+    fn aligned_start(&self, curr_words: &[String], is_final_window: bool) -> Option<usize> {
+        let n = self.committed_stems.len();
+        if n == 0 {
+            return Some(0);
+        }
+        if curr_words.len() >= n
+            && (0..n).all(|i| word_stem(&curr_words[i]) == self.committed_stems[i])
+        {
+            return Some(n);
+        }
+
+        // Fallback 1: pv2 merged/split words in the already-typed prefix.
+        let target: String = self.committed_stems.concat();
+        let mut acc = String::new();
+        for (i, w) in curr_words.iter().enumerate() {
+            acc.push_str(&word_stem(w));
+            if acc == target {
+                return Some(i + 1);
+            }
+            if acc.len() > target.len() {
+                break;
+            }
+        }
+
+        // Fallback 2: anchor on the last committed stem near index n-1 if an earlier word revised.
+        if let Some(last_stem) = self.committed_stems.last() {
+            let lo = n.saturating_sub(2);
+            let hi = (n + 2).min(curr_words.len());
+            for i in (lo..hi).rev() {
+                if &word_stem(&curr_words[i]) == last_stem {
+                    return Some(i + 1);
+                }
+            }
+        }
+
+        // On final flush, never drop remaining tail words if an earlier stem changed.
+        if is_final_window {
+            Some(n.min(curr_words.len()))
+        } else {
+            None
+        }
+    }
+}
+
+fn word_stem(w: &str) -> String {
+    w.chars()
+        .filter(|c| c.is_alphanumeric() || *c == '\'')
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 #[cfg(test)]
@@ -419,10 +531,28 @@ mod tests {
     }
 
     #[test]
-    fn chunk_joining() {
+    fn stream_agreement_progressive_and_punctuation_resilient() {
+        let mut sa = StreamAgreement::default();
+        assert_eq!(sa.step("So let's try", false), None);
+        // 2-word lookahead holds back "try out" and avoids premature trailing period on partial clip.
+        assert_eq!(sa.step("So let's try out.", false), Some("So let's".into()));
+        // Next hop revises comma and drops trailing period from "out." -> "out the thing?"
         assert_eq!(
-            join_chunks(&["  Hello,".into(), "".into(), "world! ".into()]),
-            "Hello, world!"
+            sa.step("So, let's try out the thing?", false),
+            Some(" try".into())
+        );
+        // Final window preserves the question mark cleanly.
+        assert_eq!(
+            sa.step("So, let's try out the thing?", true),
+            Some(" out the thing?".into())
+        );
+        // Stem revision in committed prefix ("it" -> "it's") does not drop final tail.
+        let mut sa2 = StreamAgreement::default();
+        assert_eq!(sa2.step("Because it is fine.", false), None);
+        assert_eq!(sa2.step("Because it is really fine.", false), Some("Because it is".into()));
+        assert_eq!(
+            sa2.step("Because it's is really fine today.", true),
+            Some(" really fine today.".into())
         );
     }
 

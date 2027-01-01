@@ -6,92 +6,176 @@ mod stt;
 mod vad;
 
 use anyhow::{Context, Result};
-use audio::{load_wav_mono_16k, play_sound_cue, Agc, CaptureHandle, SoundCue};
+use audio::{load_wav_mono_16k, play_sound_cue, Agc, CaptureHandle, SoundCue, VadHighPass};
 use inject::TextInjector;
 use ipc::{
     socket_path, ClientCommand, DaemonEvent, DaemonState, DismissAnimation, EventBus, StateReason,
 };
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use stt::{join_chunks, ModelPaths, ParakeetEngine};
+use stt::{ModelPaths, ParakeetEngine, StreamAgreement};
 use tokio::sync::{mpsc, oneshot};
 use vad::{FlushResult, ListenPhase, VadAction, VadStateMachine, FRAME_SAMPLES};
 
+const MIN_PREVIEW_SAMPLES: usize = 12_800; // 0.8 s
+const PREVIEW_HOP_SAMPLES: usize = 5_600; // 350 ms
+
 enum InferRequest {
-    Chunk {
+    Preview {
         session_id: u64,
+        window_id: u64,
+        samples: Vec<f32>,
+    },
+    Commit {
+        session_id: u64,
+        window_id: u64,
         samples: Vec<f32>,
     },
     Finalize {
-        session_id: u64,
         tail: Vec<f32>,
         reply: oneshot::Sender<Result<String>>,
     },
-    DiscardSession {
+}
+
+enum InferOutput {
+    Preview {
         session_id: u64,
+        window_id: u64,
+        text: String,
+    },
+    Commit {
+        session_id: u64,
+        window_id: u64,
+        text: String,
     },
 }
 
-fn spawn_inference_worker(mut engine: ParakeetEngine) -> mpsc::Sender<InferRequest> {
+fn spawn_inference_worker(
+    mut engine: ParakeetEngine,
+    out_tx: mpsc::Sender<InferOutput>,
+    active_session: Arc<AtomicU64>,
+) -> mpsc::Sender<InferRequest> {
     let (tx, mut rx) = mpsc::channel::<InferRequest>(32);
     std::thread::Builder::new()
         .name("murmur-infer".into())
         .spawn(move || {
-            let mut active_session: u64 = 0;
-            let mut chunks: Vec<String> = Vec::new();
-
             while let Some(req) = rx.blocking_recv() {
                 match req {
-                    InferRequest::Chunk {
+                    InferRequest::Preview {
                         session_id,
+                        window_id,
                         samples,
                     } => {
-                        if session_id < active_session {
+                        let text = if session_id != active_session.load(Ordering::Relaxed) {
+                            String::new()
+                        } else {
+                            match engine.transcribe(&samples) {
+                                Ok(t) => t,
+                                Err(err) => {
+                                    eprintln!("[stt] preview inference error: {err:#}");
+                                    String::new()
+                                }
+                            }
+                        };
+                        let _ = out_tx.blocking_send(InferOutput::Preview {
+                            session_id,
+                            window_id,
+                            text,
+                        });
+                    }
+                    InferRequest::Commit {
+                        session_id,
+                        window_id,
+                        samples,
+                    } => {
+                        if session_id != active_session.load(Ordering::Relaxed) {
                             continue;
                         }
-                        if session_id > active_session {
-                            active_session = session_id;
-                            chunks.clear();
-                        }
                         match engine.transcribe(&samples) {
-                            Ok(text) if !text.is_empty() => chunks.push(text),
-                            Ok(_) => {}
-                            Err(err) => eprintln!("[stt] chunk inference error: {err:#}"),
+                            Ok(text) => {
+                                let _ = out_tx.blocking_send(InferOutput::Commit {
+                                    session_id,
+                                    window_id,
+                                    text,
+                                });
+                            }
+                            Err(err) => eprintln!("[stt] commit inference error: {err:#}"),
                         }
                     }
-                    InferRequest::Finalize {
-                        session_id,
-                        tail,
-                        reply,
-                    } => {
-                        if session_id > active_session {
-                            active_session = session_id;
-                            chunks.clear();
-                        }
-                        let mut all = std::mem::take(&mut chunks);
+                    InferRequest::Finalize { tail, reply } => {
                         let res = if tail.is_empty() {
-                            Ok(join_chunks(&all))
+                            Ok(String::new())
                         } else {
-                            engine.transcribe(&tail).map(|tail_text| {
-                                if !tail_text.is_empty() {
-                                    all.push(tail_text);
-                                }
-                                join_chunks(&all)
-                            })
+                            engine.transcribe(&tail)
                         };
                         let _ = reply.send(res);
-                    }
-                    InferRequest::DiscardSession { session_id } => {
-                        if session_id >= active_session {
-                            active_session = session_id + 1;
-                            chunks.clear();
-                        }
                     }
                 }
             }
         })
         .expect("failed to spawn inference thread");
     tx
+}
+
+async fn inject_segment(
+    session_chars: &mut usize,
+    out: String,
+    injector: &TextInjector,
+    events: &EventBus,
+    tag: &str,
+) {
+    let chars = out.chars().count();
+    *session_chars += chars;
+    match injector.inject(out).await {
+        Ok(method) => eprintln!("[{tag}] injected {chars} chars ({method:?})"),
+        Err(err) => {
+            eprintln!("[{tag}] inject error: {err:#}");
+            events.emit(DaemonEvent::Error {
+                code: "portal_denied".into(),
+                message: err.to_string(),
+            });
+        }
+    }
+}
+
+async fn handle_infer_output(
+    out: InferOutput,
+    session_id: u64,
+    stream_window_id: &mut u64,
+    preview_in_flight: &mut bool,
+    agreement: &mut StreamAgreement,
+    session_chars: &mut usize,
+    injector: &TextInjector,
+    events: &EventBus,
+) {
+    match out {
+        InferOutput::Preview {
+            session_id: sid,
+            window_id: wid,
+            text,
+        } => {
+            *preview_in_flight = false;
+            if sid == session_id && wid == *stream_window_id {
+                if let Some(seg) = agreement.step(&text, false) {
+                    inject_segment(session_chars, seg, injector, events, "stream").await;
+                }
+            }
+        }
+        InferOutput::Commit {
+            session_id: sid,
+            window_id: wid,
+            text,
+        } => {
+            if sid == session_id && wid == *stream_window_id {
+                if let Some(seg) = agreement.step(&text, true) {
+                    inject_segment(session_chars, seg, injector, events, "commit").await;
+                }
+                *stream_window_id += 1;
+            }
+        }
+    }
 }
 
 #[tokio::main]
@@ -113,7 +197,9 @@ async fn main() -> Result<()> {
         read_vm_rss_mb().unwrap_or(0)
     );
 
-    let infer_tx = spawn_inference_worker(engine);
+    let (out_tx, mut out_rx) = mpsc::channel::<InferOutput>(32);
+    let active_session = Arc::new(AtomicU64::new(1));
+    let infer_tx = spawn_inference_worker(engine, out_tx, Arc::clone(&active_session));
     let events = EventBus::new();
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ClientCommand>(32);
 
@@ -133,10 +219,17 @@ async fn main() -> Result<()> {
     eprintln!("[ipc] listening on {}", sock_path.display());
 
     let mut capture: Option<CaptureHandle> = None;
+    let mut vad_hp = VadHighPass::new();
     let mut agc = Agc::new();
     let mut vad = VadStateMachine::new();
+    let mut agreement = StreamAgreement::default();
     let mut raw_pcm: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 8);
     let mut session_id: u64 = 1;
+    let mut vad_window_id: u64 = 1;
+    let mut stream_window_id: u64 = 1;
+    let mut preview_in_flight = false;
+    let mut last_preview_samples: usize = 0;
+    let mut session_chars: usize = 0;
 
     let mut audio_tick = tokio::time::interval(Duration::from_millis(10));
     audio_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -148,6 +241,23 @@ async fn main() -> Result<()> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = sigterm.recv() => break,
+            Some(out) = out_rx.recv() => {
+                if vad.phase() != ListenPhase::Idle {
+                    handle_infer_output(
+                        out,
+                        session_id,
+                        &mut stream_window_id,
+                        &mut preview_in_flight,
+                        &mut agreement,
+                        &mut session_chars,
+                        &injector,
+                        &events,
+                    )
+                    .await;
+                } else if matches!(out, InferOutput::Preview { .. }) {
+                    preview_in_flight = false;
+                }
+            }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     ClientCommand::Quit => break,
@@ -156,8 +266,12 @@ async fn main() -> Result<()> {
                         raw_pcm.clear();
                         if vad.phase() != ListenPhase::Idle {
                             vad.cancel();
-                            let _ = infer_tx.send(InferRequest::DiscardSession { session_id }).await;
                             session_id += 1;
+                            active_session.store(session_id, Ordering::Relaxed);
+                            agreement.reset_session();
+                            preview_in_flight = false;
+                            last_preview_samples = 0;
+                            session_chars = 0;
                             events.emit(DaemonEvent::Dismiss {
                                 animation: DismissAnimation::Fade,
                                 chars: 0,
@@ -174,9 +288,17 @@ async fn main() -> Result<()> {
                                 match CaptureHandle::start() {
                                     Ok(cap) => {
                                         capture = Some(cap);
+                                        vad_hp.reset();
                                         agc.reset();
                                         raw_pcm.clear();
                                         session_id += 1;
+                                        active_session.store(session_id, Ordering::Relaxed);
+                                        vad_window_id = 1;
+                                        stream_window_id = 1;
+                                        agreement.reset_session();
+                                        preview_in_flight = false;
+                                        last_preview_samples = 0;
+                                        session_chars = 0;
                                         vad.start_listening();
                                         play_sound_cue(SoundCue::Start);
                                         events.emit(DaemonEvent::State {
@@ -185,6 +307,7 @@ async fn main() -> Result<()> {
                                         });
                                     }
                                     Err(err) => {
+                                        eprintln!("[audio] capture start failed: {err:#}");
                                         events.emit(DaemonEvent::Error {
                                             code: "audio_unavailable".into(),
                                             message: err.to_string(),
@@ -202,20 +325,33 @@ async fn main() -> Result<()> {
                                 }
                                 drain_frames(
                                     &mut raw_pcm,
+                                    &mut vad_hp,
                                     &mut agc,
                                     &mut vad,
                                     session_id,
+                                    &mut vad_window_id,
+                                    &mut last_preview_samples,
                                     &infer_tx,
                                     &events,
                                 )
                                 .await;
                                 raw_pcm.clear();
 
-                                match vad.stop_and_flush() {
-                                    FlushResult::None | FlushResult::NoSpeech => {
-                                        let _ = infer_tx
-                                            .send(InferRequest::DiscardSession { session_id })
-                                            .await;
+                                let was_speaking = vad.phase() == ListenPhase::Speaking;
+                                let tail = match vad.stop_and_flush() {
+                                    FlushResult::Tail(t) => Some(t),
+                                    FlushResult::None | FlushResult::NoSpeech if was_speaking => Some(Vec::new()),
+                                    FlushResult::None | FlushResult::NoSpeech => None,
+                                };
+
+                                match tail {
+                                    None => {
+                                        session_id += 1;
+                                        active_session.store(session_id, Ordering::Relaxed);
+                                        agreement.reset_session();
+                                        preview_in_flight = false;
+                                        last_preview_samples = 0;
+                                        session_chars = 0;
                                         events.emit(DaemonEvent::Dismiss {
                                             animation: DismissAnimation::Fade,
                                             chars: 0,
@@ -225,7 +361,7 @@ async fn main() -> Result<()> {
                                             reason: StateReason::Done,
                                         });
                                     }
-                                    FlushResult::Tail(tail) => {
+                                    Some(tail) => {
                                         events.emit(DaemonEvent::State {
                                             state: DaemonState::Finalizing,
                                             reason: StateReason::Hotkey,
@@ -234,13 +370,12 @@ async fn main() -> Result<()> {
                                         let (reply_tx, reply_rx) = oneshot::channel();
                                         let _ = infer_tx
                                             .send(InferRequest::Finalize {
-                                                session_id,
                                                 tail,
                                                 reply: reply_tx,
                                             })
                                             .await;
 
-                                        let text = match reply_rx.await {
+                                        let tail_text = match reply_rx.await {
                                             Ok(Ok(t)) => t,
                                             Ok(Err(err)) => {
                                                 eprintln!("[stt] finalize error: {err:#}");
@@ -249,21 +384,32 @@ async fn main() -> Result<()> {
                                             Err(_) => String::new(),
                                         };
 
-                                        let char_count = text.chars().count();
-                                        if !text.is_empty() {
-                                            if let Err(err) = injector.inject(text).await {
-                                                eprintln!("[inject] {err:#}");
-                                                events.emit(DaemonEvent::Error {
-                                                    code: "portal_denied".into(),
-                                                    message: err.to_string(),
-                                                });
-                                            }
+                                        while let Ok(out) = out_rx.try_recv() {
+                                            handle_infer_output(
+                                                out,
+                                                session_id,
+                                                &mut stream_window_id,
+                                                &mut preview_in_flight,
+                                                &mut agreement,
+                                                &mut session_chars,
+                                                &injector,
+                                                &events,
+                                            )
+                                            .await;
+                                        }
+                                        if let Some(seg) = agreement.step(&tail_text, true) {
+                                            inject_segment(&mut session_chars, seg, &injector, &events, "finalize").await;
                                         }
 
+                                        let total_chars = session_chars;
+                                        agreement.reset_session();
+                                        preview_in_flight = false;
+                                        last_preview_samples = 0;
+                                        session_chars = 0;
                                         play_sound_cue(SoundCue::End);
                                         events.emit(DaemonEvent::Dismiss {
                                             animation: DismissAnimation::Drop,
-                                            chars: char_count,
+                                            chars: total_chars,
                                         });
                                         events.emit(DaemonEvent::State {
                                             state: DaemonState::Idle,
@@ -286,9 +432,12 @@ async fn main() -> Result<()> {
 
                 let expired = drain_frames(
                     &mut raw_pcm,
+                    &mut vad_hp,
                     &mut agc,
                     &mut vad,
                     session_id,
+                    &mut vad_window_id,
+                    &mut last_preview_samples,
                     &infer_tx,
                     &events,
                 )
@@ -297,7 +446,12 @@ async fn main() -> Result<()> {
                 if expired {
                     capture.take();
                     raw_pcm.clear();
-                    let _ = infer_tx.send(InferRequest::DiscardSession { session_id }).await;
+                    session_id += 1;
+                    active_session.store(session_id, Ordering::Relaxed);
+                    agreement.reset_session();
+                    preview_in_flight = false;
+                    last_preview_samples = 0;
+                    session_chars = 0;
                     events.emit(DaemonEvent::Dismiss {
                         animation: DismissAnimation::Fade,
                         chars: 0,
@@ -306,6 +460,24 @@ async fn main() -> Result<()> {
                         state: DaemonState::Idle,
                         reason: StateReason::Cooldown,
                     });
+                } else if !preview_in_flight && vad.phase() == ListenPhase::Speaking {
+                    let seg_len = vad.active_segment().len();
+                    if seg_len >= MIN_PREVIEW_SAMPLES
+                        && (last_preview_samples == 0
+                            || seg_len.saturating_sub(last_preview_samples) >= PREVIEW_HOP_SAMPLES)
+                    {
+                        last_preview_samples = seg_len;
+                        if infer_tx
+                            .try_send(InferRequest::Preview {
+                                session_id,
+                                window_id: vad_window_id,
+                                samples: vad.active_segment().to_vec(),
+                            })
+                            .is_ok()
+                        {
+                            preview_in_flight = true;
+                        }
+                    }
                 }
             }
         }
@@ -317,9 +489,12 @@ async fn main() -> Result<()> {
 
 async fn drain_frames(
     raw_pcm: &mut Vec<f32>,
+    vad_hp: &mut VadHighPass,
     agc: &mut Agc,
     vad: &mut VadStateMachine,
     session_id: u64,
+    vad_window_id: &mut u64,
+    last_preview_samples: &mut usize,
     infer_tx: &mpsc::Sender<InferRequest>,
     events: &EventBus,
 ) -> bool {
@@ -328,8 +503,9 @@ async fn drain_frames(
 
     while raw_pcm.len() - consumed >= FRAME_SAMPLES {
         let frame = &mut raw_pcm[consumed..consumed + FRAME_SAMPLES];
+        let vad_rms = vad_hp.frame_rms(frame);
         let post_rms = agc.process_frame(frame);
-        let actions = vad.push_frame(frame, post_rms);
+        let actions = vad.push_frame(frame, vad_rms, post_rms);
         consumed += FRAME_SAMPLES;
 
         for action in actions {
@@ -344,9 +520,14 @@ async fn drain_frames(
                     });
                 }
                 VadAction::CommitChunk(samples) => {
+                    let wid = *vad_window_id;
+                    *vad_window_id += 1;
+                    *last_preview_samples = 0;
+                    eprintln!("[vad] commit {:.2}s window #{wid}", samples.len() as f32 / 16_000.0);
                     let _ = infer_tx
-                        .send(InferRequest::Chunk {
+                        .send(InferRequest::Commit {
                             session_id,
+                            window_id: wid,
                             samples,
                         })
                         .await;

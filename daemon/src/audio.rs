@@ -202,6 +202,40 @@ pub fn rms(samples: &[f32]) -> f32 {
     (sum_sq / samples.len() as f32).sqrt()
 }
 
+/// 1-pole ~270 Hz high-pass filter for pre-AGC VAD energy (rejects room/fan rumble).
+pub struct VadHighPass {
+    prev_in: f32,
+    prev_out: f32,
+}
+
+impl VadHighPass {
+    pub fn new() -> Self {
+        Self {
+            prev_in: 0.0,
+            prev_out: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_in = 0.0;
+        self.prev_out = 0.0;
+    }
+
+    pub fn frame_rms(&mut self, samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let mut sum_sq = 0.0_f32;
+        for &x in samples {
+            let y = 0.90 * (self.prev_out + x - self.prev_in);
+            self.prev_in = x;
+            self.prev_out = y;
+            sum_sq += y * y;
+        }
+        (sum_sq / samples.len() as f32).sqrt()
+    }
+}
+
 /// Active PipeWire audio capture session feeding a lock-free SPSC ring buffer.
 pub struct CaptureHandle {
     _stream: Stream,
