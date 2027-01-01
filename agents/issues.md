@@ -1,60 +1,42 @@
-# Murmur — Open Issues & Handoff Context
+# Murmur — Open Issues & Stage Backlog
 
-Handoff doc for continuing in a fresh chat. Read `agents/AGENTS.md` and `agents/CONTEXT.md` first.
+Read `agents/AGENTS.md` and `agents/CONTEXT.md` first.
 
 ## Current Repo State
 
-- **Git branch**: `master` (clean working tree before this file; commit logical fixes as you go).
-- **Environment**: Linux `x86_64`, KDE Plasma `6.8.4` (`kwin_wayland`, OpenGL ES 3.2 on Intel Iris Xe), `i5-1335U`, `15Gi` RAM, `rustc 1.99.0`, `Qt 6.12.1`, `cmake 4.5.2`.
-- **Installed KWin plugin**: `/usr/lib/qt6/plugins/kwin/effects/plugins/murmur_glass.so` (built from `ui/murmur_glass/`).
-- **Important safety rule**: **Never** run `kwin_wayland --virtual` on the live `DBUS_SESSION_BUS_ADDRESS` (earlier un-isolated virtual KWin runs correlated with `Alt+Tab` breaking until logout/reboot). Always wrap any virtual compositor test in `dbus-run-session`. Logging out/back in restored `Alt+Tab`, and running `./run.sh` alone does **not** break `Alt+Tab`.
+- **Git branch**: `master` (uncommitted fixes in `daemon/src/inject.rs`, `ui/murmur_glass/murmur_glass.cpp`, `ui/murmur_glass/murmur_glass.h`).
+- **Environment**: Linux `x86_64`, KDE Plasma `6.8.4` (`kwin_wayland`, OpenGL ES 3.2 on Intel Iris Xe, `eDP-1` `1920x1080@60Hz` `Scale: 1`), `i5-1335U`, `15Gi` RAM, `rustc 1.99.0`, `Qt 6.12.1`, `cmake 4.5.2`.
+- **Installed KWin plugin**: `/usr/lib/qt6/plugins/kwin/effects/plugins/murmur_glass.so` (updated build `16:16:39`, `69520` B).
+- **Important safety rule**: **Never** run `kwin_wayland --virtual` on the live `DBUS_SESSION_BUS_ADDRESS`. Always wrap virtual compositor tests in `dbus-run-session`.
 
 ---
 
-## Open Issues to Fix
+## Organised Backlog by Stage
 
-### 1. Severe Animation Ghost Trail & Permanent Glare (`ui/murmur_glass/murmur_glass.cpp`, `ui/murmur-ui/`)
-- **Symptom (user screenshot)**: Every animation frame of the pill and falling water drop leaves stamped ghost trails and lingering glare behind on screen after the pill shrinks/moves/exits.
-- **Where to look**:
-  - `ui/murmur_glass/murmur_glass.cpp:234-317` (`prePaintWindow`, `drawWindow`):
-    - `prePaintWindow` only calls `data.setTranslucent()` and does not expand damage / repaint regions across the `320x120` window + `±16px` refraction neighborhood, nor force background repaint when the pill/droplet shrinks or hides.
-    - `drawWindow` calls `vbo->render(deviceRegion, GL_TRIANGLES, false)` and blits `m_bgFbo->blitFromRenderTarget(renderTarget, viewport, logicalRect, texRect)` (`line 260`), then blends `fragColor` (`edgeCoverage = 1.0` inside the pill) back over `renderTarget`. If `renderTarget` was not repainted cleanly beneath the whole pill bounding box, `m_bgFbo` samples the previous frame's refracted rim/glare and stamps a persistent trail frame after frame.
-  - Also check KWin's own `BlurEffect` / `ContrastEffect` pattern in `/usr/include/kwin/` (`prePaintScreen` / `prePaintWindow` / `paintScreen` / `effects->addRepaint(...)`) so background pixels behind the pill are clean every frame and zero trails remain when `murmur-ui` animates or hides.
+### Stage 03 (`agents/stages/03_liquid_glass_ui/references/open-issues.md`) — UI Position & Ghost Trails
+1. **Pending Plasma session restart**: `murmur_glass.cpp` / `murmur_glass.h` fixes are built, verified in isolated `kwin_wayland --virtual` (top-center placement, upright refraction, clean mid-drop & zero post-dismiss trails), and installed to `/usr/lib/qt6/plugins/kwin/effects/plugins/murmur_glass.so`. However, `qdbus6 org.kde.KWin /Effects unloadEffect/loadEffect` does **not** `dlclose()` plugins in `kwin_wayland`, so the live desktop is still running the old in-memory `.so` until logout/login (or Plasma Wayland restart).
+2. **Post-restart live verification**: Confirm zero trails on `eDP-1` (`EglGbmBackend`) across repeated `Ctrl+Alt+Space` cycles without needing `Meta+Shift+S`.
 
-### 2. Wrong Background Pixel Sampling ("takes the upper pixels and it's actually down") + Unexpected Vertical Position
-- **Symptom**: The glass pill appears near the bottom of the screen (in the screenshot it sits over the bottom chat footer `"Gemini is AI and can make mistakes."`), yet the refracted texture inside the pill appears to pull pixels from above (`"takes the upper pixels and it's actually down"`).
-- **Where to look**:
-  - `ui/murmur_glass/murmur_glass.cpp:57-59, 104-112, 260, 283, 293-301`:
-    - Compare `m_bgFbo->blitFromRenderTarget(renderTarget, viewport, logicalRect, texRect)` vs `effects->drawWindow(fgTarget, fgViewport, ...)` Y-orientation and `m_bgTex->matrix(NormalizedCoordinates)` (`uBgMatrix`) vs `m_fgTex->matrix(NormalizedCoordinates)` (`uFgMatrix`). `blitFromRenderTarget` likely produces a different texture Y-orientation or viewport-relative offset than `fgTarget`, causing `bgUv(vUv)` to sample vertically inverted or shifted coordinates relative to `dest`.
-    - Also inspect `ui/murmur-ui/qml/Main.qml:13-20` (`LayerShellQt.Window.anchors: LayerShellQt.Window.AnchorTop`, `margins.top: 8`) vs actual on-screen placement in KDE Plasma `6.8.4` (confirm whether the window is actually at the top or bottom and why `Main.qml` appeared near the bottom in the user's screenshot).
-
-### 3. Second `Ctrl+Alt+Space` Dictation Session Outputs Nothing (`daemon/`)
-- **Symptom**: First dictation works (`Ctrl+Alt+Space` -> speak -> `Ctrl+Alt+Space`). If the user stops with `Ctrl+Alt+Space`, then presses `Ctrl+Alt+Space` again and speaks, nothing is typed/output.
-- **Where to look** (not yet reproduced with live stderr logs; inspect `murmurd` stderr while doing 2 consecutive `Ctrl+Alt+Space` dictations):
-  - `daemon/src/main.rs:171-276`: `CaptureHandle::start()` is recreated on every `Idle -> Listening` transition and dropped (`capture.take()`) on stop. Check whether PipeWire/`cpal` fails or stalls on 2nd stream open, or if `raw_pcm` / `vad` / `agc` behaves differently on run #2.
-  - `daemon/src/inject.rs:192-291`: Check whether `EisSession` (`reis` / `RemoteDesktop`) gets `DevicePaused` / `Disconnected` or stops injecting after the first `start_emulating` / `stop_emulating` cycle (and verify why neither EIS nor `wl-copy` produced output on run #2).
-  - `daemon/src/vad.rs:168-189` & `daemon/src/portal.rs:55-82`: Confirm `GlobalShortcuts` fires `Activated` on run #2, `vad` transitions `Idle -> Listening -> Speaking`, and `Finalize` returns non-empty text.
+### Stage 02 (`agents/stages/02_backend_daemon/references/open-issues.md`) — Reliability, Long Typing & Streaming
+1. **Fixed**: Swapped `start_emulating(seq, serial)` -> `start_emulating(serial, seq)` in `daemon/src/inject.rs`.
+2. **Open — Intermittent hotkey/output drops**: Repeated `Ctrl+Alt+Space` works most of the time, then occasionally drops an utterance and recovers on the next press without restarting `murmurd`. Inspect `vad.rs` (`noise_rms` threshold drift up to `0.10`), `inject.rs` (EIS pause/disconnect), `portal.rs` (`GlobalShortcuts`), and add concise per-session stderr logging in `main.rs`.
+3. **Open — Long typing & live streaming**: `CommitChunk` (`500 ms` pause / `12.0 s` cap) currently buffers all transcribed chunks in `murmur-infer` until `Finalize`. Switch to live incremental chunk injection while recording (inject each finished chunk immediately, then only `tail` on `Finalize`) and test multi-chunk / `>12s` / `>512`-byte utterances.
 
 ---
 
-## Quick Verification Commands for Next Chat
+## Quick Verification Commands
 
-- Reproduce & inspect live daemon logs for Issue #3:
+- Rebuild & test daemon:
   ```bash
-  /home/sky/Documents/CODE/Murmur/run.sh
+  cargo test --manifest-path /home/sky/Documents/CODE/Murmur/daemon/Cargo.toml
+  cargo build --release --manifest-path /home/sky/Documents/CODE/Murmur/daemon/Cargo.toml
   ```
-- Reload updated KWin effect after fixing Issues #1 and #2:
+- Rebuild & install KWin effect (requires Plasma Wayland session restart/logout-login to reload `.so` from disk):
   ```bash
   cmake --build /home/sky/Documents/CODE/Murmur/ui/murmur_glass/build -j$(nproc)
   sudo cmake --install /home/sky/Documents/CODE/Murmur/ui/murmur_glass/build
-  qdbus6 org.kde.KWin /Effects org.kde.kwin.Effects.unloadEffect murmur_glass
-  qdbus6 org.kde.KWin /Effects org.kde.kwin.Effects.loadEffect murmur_glass
   ```
-- Rebuild `murmur-ui` / `murmurd`:
+- Run live app with stderr visible:
   ```bash
-  /usr/lib/qt6/bin/qsb --qt6 -o /home/sky/Documents/CODE/Murmur/ui/murmur-ui/shaders/pill.vert.qsb /home/sky/Documents/CODE/Murmur/ui/murmur-ui/shaders/pill.vert
-  /usr/lib/qt6/bin/qsb --qt6 -o /home/sky/Documents/CODE/Murmur/ui/murmur-ui/shaders/pill.frag.qsb /home/sky/Documents/CODE/Murmur/ui/murmur-ui/shaders/pill.frag
-  make -C /home/sky/Documents/CODE/Murmur/ui/murmur-ui -j$(nproc)
-  cargo test --manifest-path /home/sky/Documents/CODE/Murmur/daemon/Cargo.toml
-  cargo build --release --manifest-path /home/sky/Documents/CODE/Murmur/daemon/Cargo.toml
+  /home/sky/Documents/CODE/Murmur/run.sh
   ```
