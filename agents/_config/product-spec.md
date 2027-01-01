@@ -14,9 +14,9 @@
   6. **Audio cues (sub-1s, locked)**: `assets/sounds/start.wav` (`start_01_warm_pop.wav`, `0.240s`, `48000Hz`) on start; `assets/sounds/end.wav` (`end_02_warm_fade.wav`, `0.720s`, `48000Hz`) on end.
 - **Global hotkey**: XDG `GlobalShortcuts` v2 (`toggle`, default `Ctrl+Alt+Space`, `bind_shortcuts` called unconditionally on startup so `kglobalaccel` activates saved bindings across reboots) + `murmur toggle` CLI over `$XDG_RUNTIME_DIR/murmur.sock`.
 - **Text injection**: `ashpd::desktop::remote_desktop` (`PersistMode::ExplicitlyRevoked` + restore token) + `reis` (`libei`), with `wl-copy` fallback.
-- **VAD & chunking**: Software AGC (`-18 dBFS` target, `tanh` limiter), `400 ms` post-cue VAD blanking (`CUE_BLANKING_FRAMES = 20`) to ignore speaker echo, `300 ms` pre-roll, `3.0s` silence cooldown, `500 ms` pause / `12.0s` cap chunking, and `>= 100 ms` zero-padded tail flush on 2nd hotkey.
+- **VAD, chunking & live streaming**: `~270 Hz` pre-AGC high-pass VAD (`VadHighPass`), gated software AGC (`-18 dBFS` target, `tanh` limiter, `allow_boost` disabled on silence/pre-roll), `400 ms` post-cue VAD blanking (`CUE_BLANKING_FRAMES = 20`), `300 ms` pre-roll, `80 ms` onset debounce (`ONSET_DEBOUNCE_FRAMES = 4`), `3.0s` silence cooldown, `800 ms` pause / `10.0s` soft cap / `15.0s` hard cap chunking (`MAX_TRAILING_SILENCE_FRAMES = 8` trim), post-pause `speech_frames >= 4` commit gate, `>= 100 ms` zero-padded tail flush, and `LocalAgreement-2` bounded 2-word-tail `BackSpace` live preview streaming (`MIN_PREVIEW_SAMPLES = 16_000`, `PREVIEW_HOP_SAMPLES = 5_600`).
 
 ## Deferred / Pending Interactive Verification
 
-- **Post-processing**: Optional local cleanup/formatting only if total post-processing latency stays within **2–3 seconds** (not implemented; deferred unless requested).
-- **Live desktop verification**: Interactive typing check across Konsole, Firefox, and Electron/XWayland, plus visual verification of the rebuilt `murmur_glass.so` after `sudo cmake --install`.
+- **Post-processing / Spoken punctuation**: Optional `<2–3s` local cleanup or spoken punctuation rules (deferred unless requested).
+- **Cross-app QA & Packaging**: Interactive `BackSpace` + UTF-8 injection matrix across Konsole, Firefox, and Electron/XWayland, plus `$PATH` installation / GitHub Release packaging. (Live KDE glass pill refraction, trails fix, and live dictation streaming are verified on `eDP-1`.)

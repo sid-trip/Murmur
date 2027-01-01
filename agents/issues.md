@@ -4,29 +4,37 @@ Read `agents/AGENTS.md` and `agents/CONTEXT.md` first.
 
 ## Current Repo State
 
-- **Git branch**: `master` (uncommitted fixes in `daemon/src/inject.rs`, `ui/murmur_glass/murmur_glass.cpp`, `ui/murmur_glass/murmur_glass.h`).
+- **Git branch**: `master` at commit `69fc948` (clean working tree).
 - **Environment**: Linux `x86_64`, KDE Plasma `6.8.4` (`kwin_wayland`, OpenGL ES 3.2 on Intel Iris Xe, `eDP-1` `1920x1080@60Hz` `Scale: 1`), `i5-1335U`, `15Gi` RAM, `rustc 1.99.0`, `Qt 6.12.1`, `cmake 4.5.2`.
-- **Installed KWin plugin**: `/usr/lib/qt6/plugins/kwin/effects/plugins/murmur_glass.so` (updated build `16:16:39`, `69520` B).
+- **Installed KWin plugin**: `/usr/lib/qt6/plugins/kwin/effects/plugins/murmur_glass.so` (`69520` B).
 - **Important safety rule**: **Never** run `kwin_wayland --virtual` on the live `DBUS_SESSION_BUS_ADDRESS`. Always wrap virtual compositor tests in `dbus-run-session`.
 
 ---
 
 ## Organised Backlog by Stage
 
-### Stage 03 (`agents/stages/03_liquid_glass_ui/references/open-issues.md`) — UI Position & Ghost Trails
-1. **Pending Plasma session restart**: `murmur_glass.cpp` / `murmur_glass.h` fixes are built, verified in isolated `kwin_wayland --virtual` (top-center placement, upright refraction, clean mid-drop & zero post-dismiss trails), and installed to `/usr/lib/qt6/plugins/kwin/effects/plugins/murmur_glass.so`. However, `qdbus6 org.kde.KWin /Effects unloadEffect/loadEffect` does **not** `dlclose()` plugins in `kwin_wayland`, so the live desktop is still running the old in-memory `.so` until logout/login (or Plasma Wayland restart).
-2. **Post-restart live verification**: Confirm zero trails on `eDP-1` (`EglGbmBackend`) across repeated `Ctrl+Alt+Space` cycles without needing `Meta+Shift+S`.
+### Completed Since Initial Build (`45a7fe8` .. `69fc948`)
 
-### Stage 02 (`agents/stages/02_backend_daemon/references/open-issues.md`) — Reliability, Long Typing & Streaming
-1. **Fixed**: Swapped `start_emulating(seq, serial)` -> `start_emulating(serial, seq)` in `daemon/src/inject.rs`.
-2. **Open — Intermittent hotkey/output drops**: Repeated `Ctrl+Alt+Space` works most of the time, then occasionally drops an utterance and recovers on the next press without restarting `murmurd`. Inspect `vad.rs` (`noise_rms` threshold drift up to `0.10`), `inject.rs` (EIS pause/disconnect), `portal.rs` (`GlobalShortcuts`), and add concise per-session stderr logging in `main.rs`.
-3. **Open — Long typing & live streaming**: `CommitChunk` (`500 ms` pause / `12.0 s` cap) currently buffers all transcribed chunks in `murmur-infer` until `Finalize`. Switch to live incremental chunk injection while recording (inject each finished chunk immediately, then only `tail` on `Finalize`) and test multi-chunk / `>12s` / `>512`-byte utterances.
+1. **Stage 03 (`45a7fe8`) — KWin glass position & ghost trails**: Fixed `dest` device coords + `prePaintScreen` damage expansion + `GL_SCISSOR_TEST` hardware clip in [`murmur_glass.cpp`](file:///home/sky/Documents/CODE/Murmur/ui/murmur_glass/murmur_glass.cpp); verified live on `eDP-1` after Plasma session restart (top-center pill, zero trails). *(Note: `qdbus6 ... unloadEffect/loadEffect` does not `dlclose()` plugins; `.so` updates on disk require restarting `kwin_wayland`.)*
+2. **Stage 02 (`c47af73`) — Second-hotkey EIS fix**: Swapped `start_emulating(seq, serial)` -> `start_emulating(serial, seq)` in [`daemon/src/inject.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/inject.rs).
+3. **Stage 02 (`3072378` .. `69fc948`) — Live `BackSpace` streaming & anti-hallucination VAD/AGC**: Added pre-AGC `~270 Hz` high-pass VAD ([`VadHighPass`](file:///home/sky/Documents/CODE/Murmur/daemon/src/audio.rs)), gated AGC ([`Agc::process_frame_gated`](file:///home/sky/Documents/CODE/Murmur/daemon/src/audio.rs)), bounded 2-word-tail [`StreamDiff`](file:///home/sky/Documents/CODE/Murmur/daemon/src/stt.rs) + single-channel `ei::Keyboard` `BackSpace` + `254`-byte `ei_text.utf8` chunking ([`daemon/src/inject.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/inject.rs)), `MAX_TRAILING_SILENCE_FRAMES = 8` trimming, and post-pause `speech_frames >= ONSET_DEBOUNCE_FRAMES` gating ([`daemon/src/vad.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/vad.rs)). Verified live (zero phantom `"Yeah."`/`"Mm."`, clean in-place edits).
+
+### Open Backlog
+
+1. **Stage 04 — Cross-app Wayland / XWayland QA & EIS resilience**:
+   - Verify live `BackSpace` + `ei_text.utf8` injection and `>12s` multi-chunk sessions across **Konsole**, **Firefox**, and **Electron/XWayland**.
+   - Audit intermittent EIS pause/disconnect recovery & fallback behavior ([`open-issues.md`](file:///home/sky/Documents/CODE/Murmur/agents/stages/02_backend_daemon/references/open-issues.md)).
+2. **Install Ergonomics & GitHub Releases Packaging**:
+   - Install/link `murmur`, `murmurd`, `murmur-ui`, and `murmur_glass.so` onto `$PATH` / user systemd service (`murmur` CLI is currently only under `daemon/target/release/`).
+   - Add `install.sh`, `README.md`, and `.github/workflows/release.yml` for GitHub Release artifacts (tarball / Arch `.pkg.tar.zst`).
+3. **Optional Post-Processing / Spoken Punctuation**:
+   - Voice-spoken punctuation commands (e.g. `"exclamation mark"` -> `!`) or `<2-3s` local LLM cleanup if requested.
 
 ---
 
 ## Quick Verification Commands
 
-- Rebuild & test daemon:
+- Rebuild & test daemon (`18` unit tests):
   ```bash
   cargo test --manifest-path /home/sky/Documents/CODE/Murmur/daemon/Cargo.toml
   cargo build --release --manifest-path /home/sky/Documents/CODE/Murmur/daemon/Cargo.toml

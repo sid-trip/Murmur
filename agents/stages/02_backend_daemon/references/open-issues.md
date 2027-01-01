@@ -1,26 +1,18 @@
 # Stage 02 — Rust Backend Daemon: Open Issues & Streaming Plan
 
-## 1. Fixed in Code (`daemon/src/inject.rs`)
+## 1. Fixed in Code (`c47af73` .. `69fc948`)
 
-- Swapped `(seq, serial)` arguments in [`EisSession::type_text`](file:///home/sky/Documents/CODE/Murmur/daemon/src/inject.rs#L192-L231) (`dev.device.device().start_emulating(serial, seq)` on both `ei::Text` and `ei::Keyboard`). Verified 2 consecutive `murmur toggle` IPC sessions stream audio (`32` and `33` level frames) and `cargo test` passes (`14 passed; 0 failed`).
+1. **Second-hotkey EIS ordering (`c47af73`)**: Swapped `(seq, serial)` arguments to `start_emulating(serial, seq)` in [`daemon/src/inject.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/inject.rs) on both `ei::Text` and `ei::Keyboard`.
+2. **Pre-AGC High-Pass VAD & Noise-Floor Drift (`3072378` .. `69fc948`)**:
+   - Added `~270 Hz` pre-AGC high-pass RMS filtering (`VadHighPass` in [`daemon/src/audio.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/audio.rs)) and gated `Agc::process_frame_gated` boost so room silence (`0.024..0.035` RMS) is never amplified to `-18 dBFS`.
+   - Raised `ONSET_DEBOUNCE_FRAMES = 4` (`80 ms`) and threshold multiplier to `(noise_rms * 2.25).max(0.015)`, added `MAX_TRAILING_SILENCE_FRAMES = 8` (`160 ms`) trimming, and gated post-pause commits/`stop_and_flush` on `speech_frames >= ONSET_DEBOUNCE_FRAMES` in [`daemon/src/vad.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/vad.rs). Verified live with zero phantom `"Yeah."`/`"Mm."` filler hallucinations.
+3. **Live Incremental `BackSpace` Streaming (`3072378` .. `69fc948`)**:
+   - Replaced buffer-until-end behavior with periodic `Preview` inference (`MIN_PREVIEW_SAMPLES = 16_000`, `PREVIEW_HOP_SAMPLES = 5_600`, active speech gate `vad.silence_frames() <= 4`) + bounded 2-word-tail [`StreamDiff`](file:///home/sky/Documents/CODE/Murmur/daemon/src/stt.rs) + atomic single-channel `ei::Keyboard` `BackSpace` + `type_with_xkb` / `254`-byte `ei_text.utf8` chunking in [`daemon/src/inject.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/inject.rs).
 
-## 2. Intermittent Hotkey / Dictation Drops ("Sometimes works, sometimes stops suddenly")
+## 2. Remaining Open Items
 
-- **Symptom**: Repeated `Ctrl+Alt+Space` works across multiple turns, then suddenly produces no output on a session, then works again on the next attempt without restarting `murmurd`.
-- **Suspects to inspect & instrument**:
-  1. **Adaptive VAD threshold drift (`daemon/src/vad.rs:136, 191-194`)**: `self.noise_rms` adapts up to `0.04`, pushing `thresh = (noise_rms * 2.5).max(0.025)` up to `0.10`. A noise spike during `Listening` can cause normal speech to be classified as silence (`FlushResult::NoSpeech` or `CooldownExpired`).
-  2. **Silent pipeline drops (`daemon/src/main.rs:171-275`, `daemon/src/inject.rs:261-291`)**: `murmurd` currently logs errors, not per-session transitions (`Toggle` received, `vad.stop_and_flush()` reason, `Finalize` char count, `inject` method used, or `DevicePaused` / `Disconnected` events).
-  3. **EIS session state between sessions (`daemon/src/inject.rs:135-182, 278-290`)**: Check whether `libeis` sends `DevicePaused` / `Disconnected` or drops focus on `ei_text.utf8`, and ensure `handle_inject` falls back to `wl-copy` or reconnects reliably whenever `EisSession` fails.
-- **Next step**: Add concise one-line stderr diagnostics per session (`[toggle]`, `[vad]`, `[stt]`, `[inject]`) and capture a live intermittent failure in `./run.sh`.
-
-## 3. Longer Dictation & Live Streaming Injection
-
-- **Symptom / Request**: Longer dictations feel unsupported/risky because nothing types until the second `Ctrl+Alt+Space` (and if anything drops at the end, the entire utterance is lost). User asked: *"can we start streaming?"*
-- **Current behavior (`daemon/src/main.rs:35-95, 228-272`, `daemon/src/vad.rs:6-8, 153-161`)**:
-  - `VadStateMachine` already emits `VadAction::CommitChunk(samples)` on `>= 500 ms` pauses (`PAUSE_COMMIT_FRAMES = 25`, `MIN_CHUNK_SAMPLES = 12_800`) or `12.0 s` max cap (`MAX_CHUNK_SAMPLES = 192_000`).
-  - `spawn_inference_worker` transcribes each `InferRequest::Chunk` immediately, **but buffers all strings in `chunks: Vec<String>`** and waits for `InferRequest::Finalize` before returning the joined text for a single `injector.inject(text)` call.
-- **Streaming plan (smallest complete change using `pv2`)**:
-  - Note: `pv2` (`nemo-parakeet-tdt-0.6b-v2`) is an offline TDT model (not a causal token-streaming RNN-T), so streaming in Murmur is **live incremental chunk injection**:
-    1. As soon as `murmur-infer` finishes a `CommitChunk`, send the chunk text back to the main loop (or `TextInjector`) and inject it immediately while recording continues (handling inter-chunk spacing cleanly via `has_injected_in_session` + `join_chunks`-compatible space rules, avoiding duplicate spaces/leading spaces).
-    2. On `Finalize` (2nd `Ctrl+Alt+Space`), transcribe and inject only the remaining `tail` segment (preserving `session_id` cancellation/discard safety so canceled/aborted chunks never leak).
-    3. Verify long-utterance behavior (`> 12s` continuous speech, multi-chunk `> 512` byte UTF-8 in `ei_text.utf8`, and focus stability across chunks).
+1. **Cross-App `BackSpace` & EIS Resilience Matrix**:
+   - Verify live `StreamEdit` (`BackSpace` counts + `254`-byte `ei_text.utf8` / XKB fallback) and `>12s` multi-chunk dictations across Konsole, Firefox, and Electron/XWayland.
+   - Audit EIS `DevicePaused` / `Disconnected` handling in [`daemon/src/inject.rs`](file:///home/sky/Documents/CODE/Murmur/daemon/src/inject.rs) to ensure clean recovery or `wl-copy` fallback across all failure modes.
+2. **Optional Spoken Punctuation & `$PATH` Install**:
+   - Optional voice-spoken punctuation mapping (e.g. `"exclamation mark"` -> `!`) and installing `murmur`/`murmurd` into `$PATH` (`install.sh` / systemd user service).

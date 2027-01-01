@@ -76,3 +76,15 @@
 - **Rebuild & Re-verify**:
   - Re-baked `pill.vert.qsb` and `pill.frag.qsb` with `/usr/lib/qt6/bin/qsb --qt6`, rebuilt `ui/murmur-ui` (`qmake6 murmur-ui.pro && make -j$(nproc)`), and verified `QT_QPA_PLATFORM=offscreen ./murmur-ui --demo` exited with zero QML/shader errors.
   - Rebuilt `ui/murmur_glass/build` (`cmake --build build -j$(nproc)`), re-staged to `ui/murmur_glass/stage`, confirmed `ldd -r` reported `ZERO_UNDEFINED_SYMBOLS`, and verified `kwin_wayland --virtual --socket murmur-kwin-verify` with `murmur-ui --demo` loaded `"murmur_glass"` with OpenGL compositing and zero shader or QML errors.
+
+---
+
+## 4. Device-Coordinate & Trail Clipping Fix (`45a7fe8`, Live Verified)
+
+- **`ui/murmur_glass/murmur_glass.h` & `ui/murmur_glass/murmur_glass.cpp`**:
+  - Switched `dest` geometry to global device coordinates (eliminating double-Y inversion alongside `uBgMatrix`).
+  - Added `prePaintScreen` damage expansion to cover animating/shrinking pill regions cleanly.
+  - Enabled hardware `GL_SCISSOR_TEST` clipping around the pill rect during glass rendering.
+- **Verification**:
+  - Verified top-center positioning, upright background refraction, clean water-drop detachment, and zero post-dismiss trails in isolated `dbus-run-session kwin_wayland --virtual`.
+  - Reinstalled `/usr/lib/qt6/plugins/kwin/effects/plugins/murmur_glass.so` (`69520` B) and confirmed clean rendering with zero ghost trails on live Plasma Wayland (`eDP-1`) after session restart. *(Reload note: `kwin_wayland` does not `dlclose()` plugins on `unloadEffect`, so rebuilding/reinstalling the `.so` requires a Plasma logout/login to take effect.)*

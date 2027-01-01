@@ -10,13 +10,8 @@
      - `Main.qml` sends `zwlr_layer_surface_v1.set_anchor(1)` (`AnchorTop`), `set_margin(8, 0, 0, 0)`, `set_size(320, 120)`.
      - `MurmurGlassEffect::drawWindow` (`ui/murmur_glass/murmur_glass.cpp:308-338`) renders top-center with upright background refraction, clean mid-drop detachment, and zero post-dismiss trails.
 
-## 2. Verification Tasks After Plasma Session Restart
+## 2. Verification Status (Resolved in `45a7fe8`)
 
-1. Log out and back in (or restart the Plasma Wayland session) so `kwin_wayland` loads `/usr/lib/qt6/plugins/kwin/effects/plugins/murmur_glass.so` from disk.
-2. Run `./run.sh` and trigger `Ctrl+Alt+Space` repeatedly over changing/scrolling windows (terminal, browser, IDE).
-3. Confirm:
-   - Pill renders at top-center (`margins.top: 8`), never bottom.
-   - Refracted pixels match the area directly behind the pill with no Y-inversion.
-   - Zero trails or lingering glare remain during listening/speaking pulses, water-drop exit, or after dismiss without needing `Meta+Shift+S`.
-4. **If any trail still remains on `eDP-1` (`EglGbmBackend`) after logout/login**:
-   - Check `renderTarget.transform()` vs `rtTransform = 6` (`FlipY`) seen in `--virtual`, and inspect `prePaintScreen` (`ui/murmur_glass/murmur_glass.cpp:235-246`) for damage when `murmur-ui` transitions `visible: true -> false` or shrinks.
+- User restarted Plasma Wayland session and verified on live `eDP-1` (`EglGbmBackend`):
+  - Pill renders top-center (`margins.top: 8`), upright refraction, clean water-drop exit, zero ghost trails without needing `Meta+Shift+S`.
+- **Remaining operational caveat**: whenever [`murmur_glass.cpp`](file:///home/sky/Documents/CODE/Murmur/ui/murmur_glass/murmur_glass.cpp) / [`murmur_glass.h`](file:///home/sky/Documents/CODE/Murmur/ui/murmur_glass/murmur_glass.h) is rebuilt and reinstalled, a Plasma logout/login is required to reload the updated `.so` from disk.
