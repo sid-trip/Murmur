@@ -15,11 +15,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use stt::{ModelPaths, ParakeetEngine, StreamAgreement};
+use stt::{ModelPaths, ParakeetEngine, StreamDiff, StreamEdit};
 use tokio::sync::{mpsc, oneshot};
 use vad::{FlushResult, ListenPhase, VadAction, VadStateMachine, FRAME_SAMPLES};
 
-const MIN_PREVIEW_SAMPLES: usize = 12_800; // 0.8 s
+const MIN_PREVIEW_SAMPLES: usize = 16_000; // 1.0 s (300 ms pre-roll + 700 ms speech)
 const PREVIEW_HOP_SAMPLES: usize = 5_600; // 350 ms
 
 enum InferRequest {
@@ -119,17 +119,20 @@ fn spawn_inference_worker(
     tx
 }
 
-async fn inject_segment(
+async fn inject_edit(
     session_chars: &mut usize,
-    out: String,
+    edit: StreamEdit,
     injector: &TextInjector,
     events: &EventBus,
     tag: &str,
 ) {
-    let chars = out.chars().count();
-    *session_chars += chars;
-    match injector.inject(out).await {
-        Ok(method) => eprintln!("[{tag}] injected {chars} chars ({method:?})"),
+    let added = edit.append.chars().count();
+    *session_chars = session_chars.saturating_sub(edit.backspaces) + added;
+    match injector.replace(edit.backspaces, edit.append).await {
+        Ok(method) => eprintln!(
+            "[{tag}] bs={} +{added} chars ({method:?})",
+            edit.backspaces
+        ),
         Err(err) => {
             eprintln!("[{tag}] inject error: {err:#}");
             events.emit(DaemonEvent::Error {
@@ -145,7 +148,7 @@ async fn handle_infer_output(
     session_id: u64,
     stream_window_id: &mut u64,
     preview_in_flight: &mut bool,
-    agreement: &mut StreamAgreement,
+    diff: &mut StreamDiff,
     session_chars: &mut usize,
     injector: &TextInjector,
     events: &EventBus,
@@ -158,8 +161,8 @@ async fn handle_infer_output(
         } => {
             *preview_in_flight = false;
             if sid == session_id && wid == *stream_window_id {
-                if let Some(seg) = agreement.step(&text, false) {
-                    inject_segment(session_chars, seg, injector, events, "stream").await;
+                if let Some(edit) = diff.step(&text, false) {
+                    inject_edit(session_chars, edit, injector, events, "stream").await;
                 }
             }
         }
@@ -169,8 +172,8 @@ async fn handle_infer_output(
             text,
         } => {
             if sid == session_id && wid == *stream_window_id {
-                if let Some(seg) = agreement.step(&text, true) {
-                    inject_segment(session_chars, seg, injector, events, "commit").await;
+                if let Some(edit) = diff.step(&text, true) {
+                    inject_edit(session_chars, edit, injector, events, "commit").await;
                 }
                 *stream_window_id += 1;
             }
@@ -222,7 +225,7 @@ async fn main() -> Result<()> {
     let mut vad_hp = VadHighPass::new();
     let mut agc = Agc::new();
     let mut vad = VadStateMachine::new();
-    let mut agreement = StreamAgreement::default();
+    let mut diff = StreamDiff::default();
     let mut raw_pcm: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 8);
     let mut session_id: u64 = 1;
     let mut vad_window_id: u64 = 1;
@@ -248,7 +251,7 @@ async fn main() -> Result<()> {
                         session_id,
                         &mut stream_window_id,
                         &mut preview_in_flight,
-                        &mut agreement,
+                        &mut diff,
                         &mut session_chars,
                         &injector,
                         &events,
@@ -268,7 +271,7 @@ async fn main() -> Result<()> {
                             vad.cancel();
                             session_id += 1;
                             active_session.store(session_id, Ordering::Relaxed);
-                            agreement.reset_session();
+                            diff.reset_session();
                             preview_in_flight = false;
                             last_preview_samples = 0;
                             session_chars = 0;
@@ -295,7 +298,7 @@ async fn main() -> Result<()> {
                                         active_session.store(session_id, Ordering::Relaxed);
                                         vad_window_id = 1;
                                         stream_window_id = 1;
-                                        agreement.reset_session();
+                                        diff.reset_session();
                                         preview_in_flight = false;
                                         last_preview_samples = 0;
                                         session_chars = 0;
@@ -348,7 +351,7 @@ async fn main() -> Result<()> {
                                     None => {
                                         session_id += 1;
                                         active_session.store(session_id, Ordering::Relaxed);
-                                        agreement.reset_session();
+                                        diff.reset_session();
                                         preview_in_flight = false;
                                         last_preview_samples = 0;
                                         session_chars = 0;
@@ -390,19 +393,19 @@ async fn main() -> Result<()> {
                                                 session_id,
                                                 &mut stream_window_id,
                                                 &mut preview_in_flight,
-                                                &mut agreement,
+                                                &mut diff,
                                                 &mut session_chars,
                                                 &injector,
                                                 &events,
                                             )
                                             .await;
                                         }
-                                        if let Some(seg) = agreement.step(&tail_text, true) {
-                                            inject_segment(&mut session_chars, seg, &injector, &events, "finalize").await;
+                                        if let Some(edit) = diff.step(&tail_text, true) {
+                                            inject_edit(&mut session_chars, edit, &injector, &events, "finalize").await;
                                         }
 
                                         let total_chars = session_chars;
-                                        agreement.reset_session();
+                                        diff.reset_session();
                                         preview_in_flight = false;
                                         last_preview_samples = 0;
                                         session_chars = 0;
@@ -448,7 +451,7 @@ async fn main() -> Result<()> {
                     raw_pcm.clear();
                     session_id += 1;
                     active_session.store(session_id, Ordering::Relaxed);
-                    agreement.reset_session();
+                    diff.reset_session();
                     preview_in_flight = false;
                     last_preview_samples = 0;
                     session_chars = 0;
@@ -460,7 +463,10 @@ async fn main() -> Result<()> {
                         state: DaemonState::Idle,
                         reason: StateReason::Cooldown,
                     });
-                } else if !preview_in_flight && vad.phase() == ListenPhase::Speaking {
+                } else if !preview_in_flight
+                    && vad.phase() == ListenPhase::Speaking
+                    && vad.silence_frames() <= 4
+                {
                     let seg_len = vad.active_segment().len();
                     if seg_len >= MIN_PREVIEW_SAMPLES
                         && (last_preview_samples == 0
@@ -504,7 +510,8 @@ async fn drain_frames(
     while raw_pcm.len() - consumed >= FRAME_SAMPLES {
         let frame = &mut raw_pcm[consumed..consumed + FRAME_SAMPLES];
         let vad_rms = vad_hp.frame_rms(frame);
-        let post_rms = agc.process_frame(frame);
+        let allow_boost = vad.should_boost_agc(frame, vad_rms);
+        let post_rms = agc.process_frame_gated(frame, allow_boost);
         let actions = vad.push_frame(frame, vad_rms, post_rms);
         consumed += FRAME_SAMPLES;
 

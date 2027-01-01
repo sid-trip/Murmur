@@ -151,6 +151,11 @@ impl Agc {
 
     /// Processes a mono `16 kHz` frame in-place and returns the post-AGC RMS.
     pub fn process_frame(&mut self, samples: &mut [f32]) -> f32 {
+        self.process_frame_gated(samples, true)
+    }
+
+    /// Processes a mono `16 kHz` frame, updating upward AGC gain only when `allow_boost` is true.
+    pub fn process_frame_gated(&mut self, samples: &mut [f32], allow_boost: bool) -> f32 {
         if samples.is_empty() {
             return 0.0;
         }
@@ -158,14 +163,15 @@ impl Agc {
         let dt = samples.len() as f32 / TARGET_SAMPLE_RATE as f32;
         let in_rms = rms(samples);
 
-        if in_rms > self.noise_floor {
+        if allow_boost && in_rms > self.noise_floor {
             let desired = (self.target_rms / in_rms).clamp(self.min_gain, self.max_gain);
             let tau = if desired < self.gain { 0.050 } else { 0.400 };
             let alpha = 1.0 - (-dt / tau).exp();
             self.gain += alpha * (desired - self.gain);
         } else {
-            // Very slow decay toward unity during prolonged silence to avoid noise pumping.
-            let alpha = 1.0 - (-dt / 2.0).exp();
+            // Decay toward unity during silence/noise so pre-roll and pauses aren't boosted to -18 dBFS.
+            let tau = if allow_boost { 2.0 } else { 0.8 };
+            let alpha = 1.0 - (-dt / tau).exp();
             self.gain += alpha * (1.0 - self.gain);
         }
 
@@ -495,5 +501,21 @@ mod tests {
         agc.process_frame(&mut loud);
         let ceil = db_to_lin(-1.0);
         assert!(loud.iter().all(|&s| s.abs() <= ceil + 1e-6));
+    }
+
+    #[test]
+    fn agc_gated_ignores_room_noise_without_boost() {
+        let mut agc = Agc::new();
+        // ~0.030 RMS room noise (well above -50 dBFS noise_floor)
+        let noise_amp = 0.030 * 1.414;
+        let frame: Vec<f32> = (0..320)
+            .map(|i| noise_amp * (i as f32 * 0.25).sin())
+            .collect();
+        for _ in 0..50 {
+            let mut f = frame.clone();
+            let out_rms = agc.process_frame_gated(&mut f, false);
+            assert!(out_rms < 0.04, "ungated boost leaked on silence: {out_rms}");
+        }
+        assert!((agc.current_gain() - 1.0).abs() < 1e-5);
     }
 }

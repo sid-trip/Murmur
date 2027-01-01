@@ -4,11 +4,12 @@ pub const FRAME_SAMPLES: usize = 320; // 20 ms @ 16 kHz
 pub const PREROLL_SAMPLES: usize = 4_800; // 300 ms
 pub const COOLDOWN_FRAMES: usize = 150; // 3.0 s
 pub const PAUSE_COMMIT_FRAMES: usize = 40; // 800 ms (only split window on true sentence pauses)
+pub const MAX_TRAILING_SILENCE_FRAMES: usize = 8; // 160 ms kept at chunk end
 pub const MIN_CHUNK_SAMPLES: usize = 9_600; // 0.6 s
 pub const SOFT_COMMIT_SAMPLES: usize = 160_000; // 10.0 s soft cap on brief inter-word gap
 pub const MAX_CHUNK_SAMPLES: usize = 240_000; // 15.0 s hard cap
 pub const MIN_FLUSH_SAMPLES: usize = 1_600; // 100 ms
-const ONSET_DEBOUNCE_FRAMES: usize = 2; // 40 ms
+const ONSET_DEBOUNCE_FRAMES: usize = 4; // 80 ms
 const CUE_BLANKING_FRAMES: usize = 20; // 400 ms post-start-cue VAD blanking
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub struct VadStateMachine {
     onset_frames: usize,
     listening_frames: usize,
     silence_frames: usize,
+    speech_frames: usize,
     active_segment: Vec<f32>,
 }
 
@@ -55,6 +57,7 @@ impl VadStateMachine {
             onset_frames: 0,
             listening_frames: 0,
             silence_frames: 0,
+            speech_frames: 0,
             active_segment: Vec::new(),
         }
     }
@@ -84,6 +87,7 @@ impl VadStateMachine {
         self.onset_frames = 0;
         self.listening_frames = 0;
         self.silence_frames = 0;
+        self.speech_frames = 0;
         self.active_segment.clear();
     }
 
@@ -131,6 +135,7 @@ impl VadStateMachine {
                         self.active_segment.extend_from_slice(&self.onset_buf);
                         self.preroll.clear();
                         self.onset_buf.clear();
+                        self.speech_frames = self.onset_frames;
                         self.onset_frames = 0;
                         self.silence_frames = 0;
                         actions.push(VadAction::SpeechStarted);
@@ -153,23 +158,44 @@ impl VadStateMachine {
             }
             ListenPhase::Speaking => {
                 self.active_segment.extend_from_slice(frame);
-                if is_speech {
-                    self.silence_frames = 0;
+                if self.speech_frames < ONSET_DEBOUNCE_FRAMES {
+                    if is_speech {
+                        self.speech_frames += 1;
+                        self.silence_frames = 0;
+                    } else {
+                        self.speech_frames = 0;
+                        self.silence_frames += 1;
+                        self.noise_rms =
+                            (0.95 * self.noise_rms + 0.05 * vad_rms).clamp(0.002, 0.15);
+                        if self.active_segment.len() > PREROLL_SAMPLES {
+                            let excess = self.active_segment.len() - PREROLL_SAMPLES;
+                            self.active_segment.drain(..excess);
+                        }
+                    }
                 } else {
-                    self.silence_frames += 1;
-                    self.noise_rms = (0.95 * self.noise_rms + 0.05 * vad_rms).clamp(0.002, 0.15);
-                }
+                    if is_speech {
+                        self.silence_frames = 0;
+                        self.speech_frames += 1;
+                    } else {
+                        self.silence_frames += 1;
+                        self.noise_rms =
+                            (0.95 * self.noise_rms + 0.05 * vad_rms).clamp(0.002, 0.15);
+                    }
 
-                let pause_ready = self.silence_frames >= PAUSE_COMMIT_FRAMES
-                    && self.active_segment.len() >= MIN_CHUNK_SAMPLES;
-                let soft_cap_hit =
-                    !is_speech && self.active_segment.len() >= SOFT_COMMIT_SAMPLES;
-                let max_cap_hit = self.active_segment.len() >= MAX_CHUNK_SAMPLES;
+                    let pause_ready = self.silence_frames >= PAUSE_COMMIT_FRAMES
+                        && self.active_segment.len() >= MIN_CHUNK_SAMPLES;
+                    let soft_cap_hit =
+                        !is_speech && self.active_segment.len() >= SOFT_COMMIT_SAMPLES;
+                    let max_cap_hit = self.active_segment.len() >= MAX_CHUNK_SAMPLES;
 
-                if pause_ready || soft_cap_hit || max_cap_hit {
-                    let chunk = std::mem::take(&mut self.active_segment);
-                    self.silence_frames = 0;
-                    actions.push(VadAction::CommitChunk(chunk));
+                    if pause_ready || soft_cap_hit || max_cap_hit {
+                        let mut chunk = std::mem::take(&mut self.active_segment);
+                        let sil = self.silence_frames;
+                        self.silence_frames = 0;
+                        self.speech_frames = 0;
+                        trim_trailing_silence(&mut chunk, sil);
+                        actions.push(VadAction::CommitChunk(chunk));
+                    }
                 }
             }
         }
@@ -185,12 +211,15 @@ impl VadStateMachine {
                 FlushResult::NoSpeech
             }
             ListenPhase::Speaking => {
+                let has_speech = self.speech_frames >= ONSET_DEBOUNCE_FRAMES;
                 let mut tail = std::mem::take(&mut self.active_segment);
+                let sil = self.silence_frames;
                 self.reset_buffers();
                 self.phase = ListenPhase::Idle;
-                if tail.is_empty() {
+                if !has_speech || tail.is_empty() {
                     FlushResult::NoSpeech
                 } else {
+                    trim_trailing_silence(&mut tail, sil);
                     if tail.len() < MIN_FLUSH_SAMPLES {
                         tail.resize(MIN_FLUSH_SAMPLES, 0.0);
                     }
@@ -200,8 +229,17 @@ impl VadStateMachine {
         }
     }
 
+    pub fn silence_frames(&self) -> usize {
+        self.silence_frames
+    }
+
+    pub fn should_boost_agc(&self, frame: &[f32], vad_rms: f32) -> bool {
+        self.phase == ListenPhase::Speaking
+            && self.classify_frame(vad_rms, zero_crossing_rate(frame))
+    }
+
     fn classify_frame(&self, vad_rms: f32, zcr: f32) -> bool {
-        let thresh = (self.noise_rms * 1.75).max(0.012);
+        let thresh = (self.noise_rms * 2.25).max(0.015);
         vad_rms > thresh && (zcr <= 0.55 || vad_rms > 0.06)
     }
 
@@ -218,6 +256,14 @@ impl VadStateMachine {
 impl Default for VadStateMachine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn trim_trailing_silence(samples: &mut Vec<f32>, silence_frames: usize) {
+    let excess = silence_frames.saturating_sub(MAX_TRAILING_SILENCE_FRAMES) * FRAME_SAMPLES;
+    if excess > 0 && samples.len() > FRAME_SAMPLES {
+        let keep = samples.len().saturating_sub(excess).max(FRAME_SAMPLES);
+        samples.truncate(keep);
     }
 }
 
@@ -315,7 +361,7 @@ mod tests {
             }
         }
         let chunk = committed.expect("pause >= PAUSE_COMMIT_FRAMES should commit chunk");
-        assert_eq!(chunk.len(), (42 + PAUSE_COMMIT_FRAMES) * FRAME_SAMPLES);
+        assert_eq!(chunk.len(), (42 + MAX_TRAILING_SILENCE_FRAMES) * FRAME_SAMPLES);
     }
 
     #[test]
@@ -380,9 +426,10 @@ mod tests {
             vad.push_frame(&sil, 0.001, 0.001);
         }
         let sp = tone_frame(0.15);
-        // Trigger speaking (no prior preroll -> 640 samples < 1600)
-        vad.push_frame(&sp, 0.11, 0.11);
-        vad.push_frame(&sp, 0.11, 0.11);
+        // Trigger speaking (no prior preroll -> 1280 samples < 1600)
+        for _ in 0..ONSET_DEBOUNCE_FRAMES {
+            vad.push_frame(&sp, 0.11, 0.11);
+        }
         match vad.stop_and_flush() {
             FlushResult::Tail(t) => assert_eq!(t.len(), MIN_FLUSH_SAMPLES),
             other => panic!("unexpected flush result: {other:?}"),
@@ -448,5 +495,51 @@ mod tests {
             }
         }
         assert!(committed, "pause in noisy room must commit chunk");
+    }
+
+    #[test]
+    fn silence_after_pause_commit_does_not_emit_empty_chunks_or_tail() {
+        let mut vad = VadStateMachine::new();
+        vad.start_listening();
+        let sil = silence_frame();
+        for _ in 0..CUE_BLANKING_FRAMES {
+            vad.push_frame(&sil, 0.001, 0.001);
+        }
+        let sp = tone_frame(0.15);
+        for _ in 0..32 {
+            vad.push_frame(&sp, 0.11, 0.11);
+        }
+        let mut first_commits = 0;
+        for _ in 0..PAUSE_COMMIT_FRAMES {
+            for act in vad.push_frame(&sil, 0.001, 0.001) {
+                if matches!(act, VadAction::CommitChunk(_)) {
+                    first_commits += 1;
+                }
+            }
+        }
+        assert_eq!(first_commits, 1);
+
+        // 4 seconds of silence + a 2-frame click (< ONSET_DEBOUNCE_FRAMES) must not commit or pad tail.
+        let mut spurious_commits = 0;
+        for _ in 0..100 {
+            for act in vad.push_frame(&sil, 0.001, 0.001) {
+                if matches!(act, VadAction::CommitChunk(_)) {
+                    spurious_commits += 1;
+                }
+            }
+        }
+        for _ in 0..2 {
+            vad.push_frame(&sp, 0.11, 0.11);
+        }
+        for _ in 0..100 {
+            for act in vad.push_frame(&sil, 0.001, 0.001) {
+                if matches!(act, VadAction::CommitChunk(_)) {
+                    spurious_commits += 1;
+                }
+            }
+        }
+        assert_eq!(spurious_commits, 0);
+        assert!(vad.active_segment().len() <= PREROLL_SAMPLES);
+        assert_eq!(vad.stop_and_flush(), FlushResult::NoSpeech);
     }
 }
