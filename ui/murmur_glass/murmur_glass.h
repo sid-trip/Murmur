@@ -25,6 +25,7 @@ public:
 
     static bool supported();
 
+    void prePaintScreen(ScreenPrePaintData &data) override;
     void prePaintWindow(RenderView *view, EffectWindow *w, WindowPrePaintData &data) override;
     bool drawWindow(const RenderTarget &renderTarget,
                     const RenderViewport &viewport,

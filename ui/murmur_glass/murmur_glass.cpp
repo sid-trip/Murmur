@@ -13,6 +13,7 @@
 #include <wayland/layershell_v1.h>
 
 #include <array>
+#include <cmath>
 
 namespace KWin
 {
@@ -231,6 +232,19 @@ bool MurmurGlassEffect::ensureTargets(const QSize &pixelSize)
     return true;
 }
 
+void MurmurGlassEffect::prePaintScreen(ScreenPrePaintData &data)
+{
+    for (EffectWindow *w : effects->stackingOrder()) {
+        if (isMurmurPill(w) && w->isVisible()) {
+            const Rect geo = w->frameGeometry().toRect();
+            if (data.paint.intersects(geo)) {
+                data.paint |= geo;
+            }
+        }
+    }
+    effects->prePaintScreen(data);
+}
+
 void MurmurGlassEffect::prePaintWindow(RenderView *view, EffectWindow *w, WindowPrePaintData &data)
 {
     if (isMurmurPill(w)) {
@@ -278,8 +292,9 @@ bool MurmurGlassEffect::drawWindow(const RenderTarget &renderTarget,
     glActiveTexture(GL_TEXTURE0);
     m_bgTex->bind();
 
+    const qreal scale = viewport.scale();
     ShaderManager::instance()->pushShader(m_shader.get());
-    m_shader->setUniform("uMvp", viewport.projectionMatrix() * data.toMatrix(viewport.scale()));
+    m_shader->setUniform("uMvp", viewport.projectionMatrix() * data.toMatrix(scale));
     m_shader->setUniform("uBgMatrix", m_bgTex->matrix(NormalizedCoordinates));
     m_shader->setUniform("uFgMatrix", m_fgTex->matrix(NormalizedCoordinates));
     m_shader->setUniform("uBgTex", 0);
@@ -290,7 +305,11 @@ bool MurmurGlassEffect::drawWindow(const RenderTarget &renderTarget,
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
-    const RectF dest = viewport.mapToRenderTarget(w->frameGeometry());
+    // projectionMatrix() expects global device coordinates (matching OffscreenEffect), not mapToRenderTarget().
+    const RectF dest(std::round(w->x() * scale),
+                     std::round(w->y() * scale),
+                     pixelSize.width(),
+                     pixelSize.height());
     const std::array<GLVertex2D, 6> quad = {{
         {QVector2D(dest.left(), dest.top()), QVector2D(0.0f, 0.0f)},
         {QVector2D(dest.right(), dest.top()), QVector2D(1.0f, 0.0f)},
@@ -300,10 +319,23 @@ bool MurmurGlassEffect::drawWindow(const RenderTarget &renderTarget,
         {QVector2D(dest.left(), dest.bottom()), QVector2D(0.0f, 1.0f)},
     }};
 
+    const bool hardwareClipping = (deviceRegion != Region::infinite());
+    const GLboolean scissorWasEnabled = glIsEnabled(GL_SCISSOR_TEST);
+    const Region clipRegion = hardwareClipping
+        ? viewport.transform().map(deviceRegion, viewport.deviceSize())
+        : deviceRegion;
+    if (hardwareClipping) {
+        glEnable(GL_SCISSOR_TEST);
+    }
+
     GLVertexBuffer *vbo = GLVertexBuffer::streamingBuffer();
     vbo->reset();
     vbo->setVertices(quad);
-    vbo->render(deviceRegion, GL_TRIANGLES, false);
+    vbo->render(clipRegion, GL_TRIANGLES, hardwareClipping);
+
+    if (hardwareClipping && !scissorWasEnabled) {
+        glDisable(GL_SCISSOR_TEST);
+    }
 
     glDisable(GL_BLEND);
     ShaderManager::instance()->popShader();
