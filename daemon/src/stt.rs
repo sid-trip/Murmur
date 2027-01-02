@@ -335,7 +335,7 @@ fn argmax(slice: &[f32]) -> usize {
     best_idx
 }
 
-/// Converts SentencePiece token IDs into clean UTF-8 text.
+/// Converts SentencePiece token IDs into clean, sanitized UTF-8 text.
 pub fn format_sentencepiece(token_ids: &[usize], vocab: &[String]) -> String {
     let mut out = String::new();
     for &id in token_ids {
@@ -354,7 +354,259 @@ pub fn format_sentencepiece(token_ids: &[usize], vocab: &[String]) -> String {
             }
         }
     }
-    out.trim().to_string()
+    sanitize_transcript(&out)
+}
+
+/// Deterministic cleanup for common Parakeet TDT decoding glitches.
+pub fn sanitize_transcript(raw: &str) -> String {
+    let filtered = filter_and_normalize_ws(raw);
+    if filtered.is_empty() {
+        return String::new();
+    }
+    let pre = fix_punctuation_spacing_pre(&filtered);
+    let cleaned = clean_word_tokens(&pre);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let out = fix_punctuation_spacing_post(&cleaned);
+    if out.chars().any(|c| c.is_alphanumeric()) {
+        out
+    } else {
+        String::new()
+    }
+}
+
+fn is_allowed_transcript_char(c: char) -> bool {
+    c.is_ascii_graphic()
+        || c == ' '
+        || ('\u{00C0}'..='\u{024F}').contains(&c)
+        || matches!(c, '’' | '‘' | '“' | '”' | '—' | '–' | '…')
+}
+
+fn filter_and_normalize_ws(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let mapped = if ch.is_whitespace() || !is_allowed_transcript_char(ch) {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn is_attaching_punct(c: char) -> bool {
+    matches!(c, ',' | '.' | '?' | '!' | ';' | ':' | '%')
+}
+
+fn is_contraction_suffix(rest: &str) -> bool {
+    let suffix: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(suffix.as_str(), "s" | "t" | "m" | "re" | "ve" | "ll" | "d")
+}
+
+fn fix_punctuation_spacing_pre(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == ' ' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if is_attaching_punct(next) {
+                i += 1;
+                continue;
+            }
+            if matches!(next, '\'' | '’')
+                && out.chars().last().is_some_and(|c| c.is_alphanumeric())
+            {
+                let rest: String = chars[i + 2..].iter().collect();
+                if is_contraction_suffix(&rest) {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        // Collapse duplicate comma/period pairs (keep '...' ellipsis intact).
+        if matches!(ch, ',' | '.') && out.ends_with(',') {
+            if ch == '.' {
+                out.pop();
+                out.push('.');
+            }
+            i += 1;
+            continue;
+        }
+        if ch == ',' && out.ends_with('.') {
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn split_token_edges(tok: &str) -> (&str, &str, &str) {
+    let start = tok
+        .char_indices()
+        .find(|&(_, c)| c.is_alphanumeric())
+        .map(|(i, _)| i)
+        .unwrap_or(tok.len());
+    let end = tok
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| c.is_alphanumeric())
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(start);
+    if start >= end {
+        ("", tok, "")
+    } else {
+        (&tok[..start], &tok[start..end], &tok[end..])
+    }
+}
+
+fn is_filler_word(core: &str) -> bool {
+    matches!(
+        core.to_ascii_lowercase().as_str(),
+        "uh" | "uhh" | "um" | "umm" | "erm" | "hmm"
+    )
+}
+
+fn is_valid_english_double(lower: &str) -> bool {
+    matches!(lower, "had" | "that")
+}
+
+fn fix_pronoun_i(core: &str) -> Option<String> {
+    let lower = core.to_ascii_lowercase();
+    if lower == "i"
+        || matches!(
+            lower.as_str(),
+            "i'm" | "i've" | "i'll" | "i'd" | "i’m" | "i’ve" | "i’ll" | "i’d"
+        )
+    {
+        let mut s = String::with_capacity(core.len());
+        s.push('I');
+        s.push_str(&core[1..]);
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn clean_word_tokens(s: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut prev_core_lower: Option<String> = None;
+    let mut prev_had_trailing_punct = false;
+
+    for raw_tok in s.split(' ') {
+        if raw_tok.is_empty() {
+            continue;
+        }
+        let (lead, core, trail) = split_token_edges(raw_tok);
+        if core.is_empty() {
+            if let Some(last) = kept.last_mut() {
+                last.push_str(raw_tok);
+                prev_had_trailing_punct = true;
+            }
+            continue;
+        }
+
+        if lead.is_empty() && is_filler_word(core) {
+            if let Some(last) = kept.last_mut() {
+                if !prev_had_trailing_punct
+                    && trail.chars().any(|c| matches!(c, '.' | '?' | '!'))
+                {
+                    if let Some(p) = trail.chars().find(|c| matches!(c, '.' | '?' | '!')) {
+                        last.push(p);
+                        prev_had_trailing_punct = true;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let fixed_core = fix_pronoun_i(core).unwrap_or_else(|| core.to_string());
+        let core_lower = fixed_core.to_ascii_lowercase();
+
+        if lead.is_empty()
+            && !prev_had_trailing_punct
+            && prev_core_lower.as_deref() == Some(core_lower.as_str())
+            && !is_valid_english_double(&core_lower)
+        {
+            if !trail.is_empty() {
+                if let Some(last) = kept.last_mut() {
+                    last.push_str(trail);
+                }
+                prev_had_trailing_punct = true;
+            }
+            continue;
+        }
+
+        let mut rebuilt = String::with_capacity(raw_tok.len());
+        rebuilt.push_str(lead);
+        rebuilt.push_str(&fixed_core);
+        rebuilt.push_str(trail);
+        prev_core_lower = Some(core_lower);
+        prev_had_trailing_punct = !trail.is_empty();
+        kept.push(rebuilt);
+    }
+
+    kept.join(" ")
+}
+
+fn fix_punctuation_spacing_post(s: &str) -> String {
+    let trimmed = s.trim_start_matches(|c: char| matches!(c, ',' | ';' | ':')).trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    let mut cap_next = true;
+
+    for (i, &ch) in chars.iter().enumerate() {
+        let out_ch = if cap_next && ch.is_ascii_lowercase() {
+            cap_next = false;
+            ch.to_ascii_uppercase()
+        } else {
+            if ch.is_alphanumeric() {
+                cap_next = false;
+            }
+            ch
+        };
+        out.push(out_ch);
+
+        let mut inserted_space = false;
+        if let Some(&next) = chars.get(i + 1) {
+            let need_space = (matches!(ch, ',' | ';' | '?' | '!') && next.is_ascii_alphabetic())
+                || (ch == '.'
+                    && i > 0
+                    && chars[i - 1].is_ascii_alphabetic()
+                    && next.is_ascii_uppercase());
+            if need_space {
+                out.push(' ');
+                inserted_space = true;
+            }
+        }
+
+        if matches!(ch, '.' | '?' | '!') && (inserted_space || chars.get(i + 1) == Some(&' ')) {
+            cap_next = true;
+        }
+    }
+
+    out
 }
 
 /// Incremental character-diff streaming tracker with a locked prefix and 2-word editable tail.
@@ -413,9 +665,13 @@ impl StreamDiff {
 
         let has_prefix = self.has_prior_window_output || !self.locked_stems.is_empty();
         let tail_str = curr_tail_words.join(" ");
+        let attaches = tail_str
+            .chars()
+            .next()
+            .is_some_and(|c| is_attaching_punct(c) || matches!(c, '\'' | '’' | ')'));
         let target_tail = if tail_str.is_empty() {
             String::new()
-        } else if has_prefix {
+        } else if has_prefix && !attaches {
             format!(" {tail_str}")
         } else {
             tail_str
@@ -624,5 +880,42 @@ mod tests {
         assert_eq!(v[0], "<unk>");
         assert_eq!(v[1], "▁hi");
         assert_eq!(v[1024], "<blk>");
+    }
+
+    #[test]
+    fn sanitize_transcript_cleans_glitches() {
+        assert_eq!(
+            sanitize_transcript("  um ,  i  think   it 's  the the  best .  "),
+            "I think it's the best."
+        );
+        assert_eq!(
+            sanitize_transcript("hello, uh, world!next?yes.Done"),
+            "Hello, world! Next? Yes. Done"
+        );
+        assert_eq!(
+            sanitize_transcript("Пdon 't  drop  3.14 or 1,000 or foo.rs or that that ."),
+            "Don't drop 3.14 or 1,000 or foo.rs or that that."
+        );
+        assert_eq!(sanitize_transcript("uh... , . -"), "");
+        assert_eq!(sanitize_transcript("i'm 50 % sure"), "I'm 50% sure");
+    }
+
+    #[test]
+    fn stream_diff_attaches_punct_without_leading_space() {
+        let mut sd = StreamDiff::default();
+        assert_eq!(
+            sd.step("Hello world.", true),
+            Some(StreamEdit {
+                backspaces: 0,
+                append: "Hello world.".into(),
+            })
+        );
+        assert_eq!(
+            sd.step("!", true),
+            Some(StreamEdit {
+                backspaces: 0,
+                append: "!".into(),
+            })
+        );
     }
 }
