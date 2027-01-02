@@ -154,6 +154,10 @@ impl ParakeetEngine {
         })
     }
 
+    pub fn ort_env(&self) -> &ort::environment::Environment {
+        &self._env
+    }
+
     /// Transcribes a mono `16 kHz` `f32` audio buffer into formatted text.
     pub fn transcribe(&mut self, audio_16k: &[f32]) -> Result<String> {
         if audio_16k.is_empty() {
@@ -370,7 +374,10 @@ pub fn sanitize_transcript(raw: &str) -> String {
     }
     let spaced = fix_punctuation_spacing_post(&cleaned);
     let out = apply_spoken_formatting_commands(&spaced);
-    if out.chars().any(|c| c.is_alphanumeric() || c == '\n') {
+    if out
+        .chars()
+        .any(|c| c.is_alphanumeric() || matches!(c, '\n' | '?' | '!'))
+    {
         out
     } else {
         String::new()
@@ -643,6 +650,12 @@ fn apply_spoken_formatting_commands(s: &str) -> String {
             let (l2, c2, t2) = split_token_edges(tokens[i + 1]);
             let c1_l = c1.to_ascii_lowercase();
             let c2_l = c2.to_ascii_lowercase();
+            let prev_det = || {
+                i > 0 && {
+                    let (_, pc, pt) = split_token_edges(tokens[i - 1]);
+                    pt.is_empty() && is_noun_determiner(&pc.to_ascii_lowercase())
+                }
+            };
             let is_nl_cmd = l1.is_empty()
                 && t1.is_empty()
                 && l2.is_empty()
@@ -655,18 +668,36 @@ fn apply_spoken_formatting_commands(s: &str) -> String {
                         .chars()
                         .last()
                         .is_some_and(|c| matches!(c, ',' | '.' | '?' | '!' | ';' | ':'));
-                let prev_det = i > 0 && {
-                    let (_, pc, pt) = split_token_edges(tokens[i - 1]);
-                    pt.is_empty() && is_noun_determiner(&pc.to_ascii_lowercase())
-                };
                 let next_punct_or_end = i + 2 == tokens.len() || !t2.is_empty();
 
-                if !prev_det && (prev_punct || next_punct_or_end) {
+                if !prev_det() && (prev_punct || next_punct_or_end) {
                     // Strip trailing comma/space right before the command; preserve .?!
                     while out.ends_with(' ') || out.ends_with(',') {
                         out.pop();
                     }
                     out.push_str(if c2_l == "paragraph" { "\n\n" } else { "\n" });
+                    cap_next = true;
+                    i += 2;
+                    continue;
+                }
+            }
+
+            let spoken_punct =
+                if l1.is_empty() && (t1.is_empty() || matches!(t1, "," | ".")) && l2.is_empty() {
+                    match (c1_l.as_str(), c2_l.as_str()) {
+                        ("question", "mark") => Some('?'),
+                        ("exclamation", "mark" | "point") => Some('!'),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+            if let Some(punct) = spoken_punct {
+                if !prev_det() {
+                    while out.ends_with(|c: char| matches!(c, ' ' | ',' | '.' | '?' | '!')) {
+                        out.pop();
+                    }
+                    out.push(punct);
                     cap_next = true;
                     i += 2;
                     continue;
@@ -744,6 +775,13 @@ impl StreamDiff {
         for _ in 0..edit.backspaces {
             self.session_text.pop();
         }
+        if edit.backspaces == 0
+            && edit.append.starts_with(['?', '!'])
+            && !self.session_text.ends_with("..")
+            && self.session_text.ends_with(['.', ','])
+        {
+            self.session_text.pop();
+        }
         self.session_text.push_str(&edit.append);
     }
 
@@ -759,6 +797,16 @@ impl StreamDiff {
 
     /// Computes next `(app_edit, pill_text)` step and updates buffered `session_text`.
     pub fn step(&mut self, hyp_text: &str, is_final_window: bool) -> StreamStep {
+        self.step_with(hyp_text, is_final_window, None)
+    }
+
+    /// Computes next `(app_edit, pill_text)` step, optionally using `semantic` embeddings for self-correction splices.
+    pub fn step_with(
+        &mut self,
+        hyp_text: &str,
+        is_final_window: bool,
+        semantic: Option<&mut crate::semantic::SemanticScorer>,
+    ) -> StreamStep {
         let mut core = hyp_text.trim_matches(' ');
         if !is_final_window && !core.ends_with('\n') {
             // Avoid locking/emitting the dummy trailing '.' pv2 appends to partial clips.
@@ -852,7 +900,13 @@ impl StreamDiff {
                 self.apply_to_session(&e);
                 Some(e)
             };
-            let corrected = apply_self_corrections(&self.session_text);
+            let formatted: String = self
+                .session_text
+                .split('\n')
+                .map(apply_spoken_formatting_commands)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let corrected = apply_self_corrections_with(&formatted, semantic);
             if corrected != self.session_text {
                 self.session_text = corrected;
                 self.window_history.clear();
@@ -1062,6 +1116,7 @@ fn token_type_match(a: &str, b: &str) -> bool {
 fn find_best_splice(
     before_words: &[(usize, usize, &str)],
     after_words: &[(usize, usize, &str)],
+    sem_sims: Option<&[f32]>,
 ) -> (usize, f32) {
     if before_words.is_empty() || after_words.is_empty() {
         return (0, 0.0);
@@ -1103,6 +1158,10 @@ fn find_best_splice(
             score += 1.5;
         }
 
+        if let Some(sims) = sem_sims {
+            score += sims.get(k).copied().unwrap_or(0.0).max(0.0) * 6.5;
+        }
+
         score -= 0.35 * (r_len as f32 - a_len as f32).abs();
         if score > best_score {
             best_score = score;
@@ -1112,8 +1171,16 @@ fn find_best_splice(
     (best_k, best_score)
 }
 
-/// Resolves spoken self-correction cues (`"no, wait"`, `"no, actually"`, `"wait, no"`, `"actually, no"`, `"or rather"`, and anchored `"I mean"`) using word/type similarity to splice cleanly inside the preceding sentence.
+#[cfg(test)]
 fn apply_self_corrections(s: &str) -> String {
+    apply_self_corrections_with(s, None)
+}
+
+/// Resolves spoken self-correction cues (`"no, wait"`, `"no, actually"`, `"wait, no"`, `"actually, no"`, `"or rather"`, and anchored `"I mean"`) using word/type similarity and optional MiniLM embeddings to splice cleanly inside the preceding sentence.
+fn apply_self_corrections_with(
+    s: &str,
+    mut semantic: Option<&mut crate::semantic::SemanticScorer>,
+) -> String {
     let mut cur = s.to_string();
     let mut search_from_word = 1usize;
 
@@ -1172,8 +1239,39 @@ fn apply_self_corrections(s: &str) -> String {
         let after_rest = &after_all[clause_end..];
         let after_words = word_spans(after_clause);
 
-        let (best_k, best_score) = find_best_splice(&last_words, &after_words);
-        let min_score = if is_soft { 3.0 } else { 2.0 };
+        let sem_sims = semantic.as_deref_mut().and_then(|sem| {
+            let q = after_clause.trim_end_matches(|c: char| matches!(c, '.' | '?' | '!' | ',' | ';'));
+            if q.is_empty() || last_words.is_empty() {
+                return None;
+            }
+            let sem_start = last_words.len().saturating_sub(12);
+            let candidates: Vec<String> = last_words[sem_start..]
+                .iter()
+                .map(|w| {
+                    last_sentence[w.0..]
+                        .trim_end_matches(|c: char| matches!(c, '.' | '?' | '!' | ',' | ';'))
+                        .to_string()
+                })
+                .collect();
+            let raw = match sem.similarities(q, &candidates) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[semantic] inference warning: {e:#}");
+                    return None;
+                }
+            };
+            let mut full = vec![0.0_f32; sem_start];
+            full.extend(raw);
+            Some(full)
+        });
+
+        let (best_k, best_score) =
+            find_best_splice(&last_words, &after_words, sem_sims.as_deref());
+        let min_score = if is_soft {
+            if sem_sims.is_some() { 3.5 } else { 3.0 }
+        } else {
+            2.0
+        };
         if is_soft && best_score < min_score {
             search_from_word = cue_word_idx + 2;
             continue;
@@ -1576,6 +1674,61 @@ mod tests {
         assert_eq!(
             apply_self_corrections("I have no wait time at all."),
             "I have no wait time at all."
+        );
+    }
+
+    #[test]
+    fn spoken_punctuation_commands() {
+        assert_eq!(
+            sanitize_transcript("Past five days question mark Oh well"),
+            "Past five days? Oh well"
+        );
+        assert_eq!(
+            sanitize_transcript("Past five days, Question mark? oh well."),
+            "Past five days? Oh well."
+        );
+        assert_eq!(
+            sanitize_transcript("That works exclamation mark really nice exclamation point"),
+            "That works! Really nice!"
+        );
+        assert_eq!(
+            sanitize_transcript("Notice the question mark in the sentence."),
+            "Notice the question mark in the sentence."
+        );
+        assert_eq!(sanitize_transcript("Exclamation mark."), "!");
+        assert_eq!(sanitize_transcript("Question mark."), "?");
+
+        let mut sd = StreamDiff::default();
+        assert_eq!(sd.step("That was awesome.", true).draft, "That was awesome.");
+        let bang = sanitize_transcript("Exclamation mark.");
+        assert_eq!(sd.step(&bang, true).draft, "That was awesome!");
+
+        let mut sd2 = StreamDiff::default();
+        assert_eq!(
+            sd2.step("That was cool exclamation.", true).draft,
+            "That was cool exclamation."
+        );
+        assert_eq!(sd2.step("Mark.", true).draft, "That was cool!");
+    }
+
+    #[test]
+    fn semantic_self_correction_paraphrases() {
+        let Some(mut sem) = crate::semantic::SemanticScorer::try_load() else {
+            return;
+        };
+        assert_eq!(
+            apply_self_corrections_with(
+                "The app is really fast, no, actually, super quick.",
+                Some(&mut sem),
+            ),
+            "The app is super quick."
+        );
+        assert_eq!(
+            apply_self_corrections_with(
+                "It's pretty cool, I mean, I like it.",
+                Some(&mut sem),
+            ),
+            "It's pretty cool, I mean, I like it."
         );
     }
 }

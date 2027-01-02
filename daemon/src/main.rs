@@ -2,6 +2,7 @@ mod audio;
 mod inject;
 mod ipc;
 mod portal;
+mod semantic;
 mod stt;
 mod vad;
 
@@ -11,6 +12,7 @@ use inject::TextInjector;
 use ipc::{
     socket_path, ClientCommand, DaemonEvent, DaemonState, DismissAnimation, EventBus, StateReason,
 };
+use semantic::SemanticScorer;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -149,6 +151,7 @@ async fn handle_infer_output(
     stream_window_id: &mut u64,
     preview_in_flight: &mut bool,
     diff: &mut StreamDiff,
+    semantic: Option<&mut SemanticScorer>,
     events: &EventBus,
 ) {
     match out {
@@ -169,7 +172,7 @@ async fn handle_infer_output(
             text,
         } => {
             if sid == session_id && wid == *stream_window_id {
-                let step = diff.step(&text, true);
+                let step = diff.step_with(&text, true, semantic);
                 events.emit(DaemonEvent::Preview { text: step.draft });
                 *stream_window_id += 1;
             }
@@ -199,6 +202,7 @@ async fn main() -> Result<()> {
         t0.elapsed().as_secs_f64(),
         read_vm_rss_mb().unwrap_or(0)
     );
+    let mut semantic = SemanticScorer::try_load_with_env(Some(engine.ort_env()));
 
     let (out_tx, mut out_rx) = mpsc::channel::<InferOutput>(32);
     let active_session = Arc::new(AtomicU64::new(1));
@@ -251,6 +255,7 @@ async fn main() -> Result<()> {
                         &mut stream_window_id,
                         &mut preview_in_flight,
                         &mut diff,
+                        semantic.as_mut(),
                         &events,
                     )
                     .await;
@@ -391,11 +396,12 @@ async fn main() -> Result<()> {
                                                 &mut stream_window_id,
                                                 &mut preview_in_flight,
                                                 &mut diff,
+                                                semantic.as_mut(),
                                                 &events,
                                             )
                                             .await;
                                         }
-                                        let _ = diff.step(&tail_text, true);
+                                        let _ = diff.step_with(&tail_text, true, semantic.as_mut());
                                         let raw_session = diff.take_session_text();
                                         events.emit(DaemonEvent::Preview { text: String::new() });
 
