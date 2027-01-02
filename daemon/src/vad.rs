@@ -9,7 +9,8 @@ pub const MIN_CHUNK_SAMPLES: usize = 9_600; // 0.6 s
 pub const SOFT_COMMIT_SAMPLES: usize = 160_000; // 10.0 s soft cap on brief inter-word gap
 pub const MAX_CHUNK_SAMPLES: usize = 240_000; // 15.0 s hard cap
 pub const MIN_FLUSH_SAMPLES: usize = 1_600; // 100 ms
-const ONSET_DEBOUNCE_FRAMES: usize = 4; // 80 ms
+const ONSET_DEBOUNCE_FRAMES: usize = 4; // 80 ms initial onset
+const POST_COMMIT_ONSET_FRAMES: usize = 3; // 60 ms post-pause continuation (still rejects 2-frame clicks)
 const CUE_BLANKING_FRAMES: usize = 20; // 400 ms post-start-cue VAD blanking
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +159,7 @@ impl VadStateMachine {
             }
             ListenPhase::Speaking => {
                 self.active_segment.extend_from_slice(frame);
-                if self.speech_frames < ONSET_DEBOUNCE_FRAMES {
+                if self.speech_frames < POST_COMMIT_ONSET_FRAMES {
                     if is_speech {
                         self.speech_frames += 1;
                         self.silence_frames = 0;
@@ -211,7 +212,7 @@ impl VadStateMachine {
                 FlushResult::NoSpeech
             }
             ListenPhase::Speaking => {
-                let has_speech = self.speech_frames >= ONSET_DEBOUNCE_FRAMES;
+                let has_speech = self.speech_frames >= POST_COMMIT_ONSET_FRAMES;
                 let mut tail = std::mem::take(&mut self.active_segment);
                 let sil = self.silence_frames;
                 self.reset_buffers();
@@ -234,8 +235,12 @@ impl VadStateMachine {
     }
 
     pub fn should_boost_agc(&self, frame: &[f32], vad_rms: f32) -> bool {
-        self.phase == ListenPhase::Speaking
-            && self.classify_frame(vad_rms, zero_crossing_rate(frame))
+        if self.phase != ListenPhase::Speaking {
+            return false;
+        }
+        let zcr = zero_crossing_rate(frame);
+        let soft_thresh = (self.noise_rms * 1.75).max(0.012);
+        vad_rms > soft_thresh && (zcr <= 0.55 || vad_rms > 0.05)
     }
 
     fn classify_frame(&self, vad_rms: f32, zcr: f32) -> bool {

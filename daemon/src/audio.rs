@@ -165,7 +165,7 @@ impl Agc {
 
         if allow_boost && in_rms > self.noise_floor {
             let desired = (self.target_rms / in_rms).clamp(self.min_gain, self.max_gain);
-            let tau = if desired < self.gain { 0.050 } else { 0.400 };
+            let tau = if desired < self.gain { 0.050 } else { 0.100 };
             let alpha = 1.0 - (-dt / tau).exp();
             self.gain += alpha * (desired - self.gain);
         } else {
