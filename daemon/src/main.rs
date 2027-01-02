@@ -594,3 +594,47 @@ fn read_vm_rss_mb() -> Option<u64> {
     }
     None
 }
+
+/// Locates a bundled asset (e.g. `models/nemo128.onnx` or `sounds/start.wav`) across dev, tarball, user, and system prefixes.
+pub(crate) fn find_bundled_asset(rel: &str) -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("assets").join(rel));
+            candidates.push(dir.join("../assets").join(rel));
+            candidates.push(dir.join("../../assets").join(rel));
+            candidates.push(dir.join("../../../assets").join(rel));
+            candidates.push(dir.join("../share/murmur/assets").join(rel));
+        }
+    }
+    candidates.push(std::path::PathBuf::from("assets").join(rel));
+    candidates.push(std::path::PathBuf::from("../assets").join(rel));
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        candidates.push(std::path::PathBuf::from(xdg).join("murmur/assets").join(rel));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(
+            std::path::PathBuf::from(home)
+                .join(".local/share/murmur/assets")
+                .join(rel),
+        );
+    }
+    candidates.push(std::path::PathBuf::from("/usr/local/share/murmur/assets").join(rel));
+    candidates.push(std::path::PathBuf::from("/usr/share/murmur/assets").join(rel));
+    #[cfg(debug_assertions)]
+    candidates.push(
+        std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets")).join(rel),
+    );
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_bundled_asset;
+
+    #[test]
+    fn bundled_assets_discoverable() {
+        assert!(find_bundled_asset("models/nemo128.onnx").is_some());
+        assert!(find_bundled_asset("sounds/start.wav").is_some());
+        assert!(find_bundled_asset("sounds/end.wav").is_some());
+    }
+}

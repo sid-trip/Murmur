@@ -37,9 +37,16 @@ pub fn ensure_desktop_entry() -> Result<PathBuf> {
 
     let apps_dir = data_dir.join("applications");
     std::fs::create_dir_all(&apps_dir)?;
-    let dest = apps_dir.join(format!("{APP_ID}.desktop"));
+    let desktop_name = format!("{APP_ID}.desktop");
+    let system_installed = [
+        PathBuf::from("/usr/share/applications").join(&desktop_name),
+        PathBuf::from("/usr/local/share/applications").join(&desktop_name),
+    ]
+    .into_iter()
+    .any(|p| p.is_file());
 
-    if !dest.exists() {
+    let dest = apps_dir.join(desktop_name);
+    if !dest.exists() && !system_installed {
         let exe = std::env::current_exe()
             .ok()
             .and_then(|p| p.to_str().map(ToOwned::to_owned))

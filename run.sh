@@ -2,8 +2,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DAEMON="$ROOT/daemon/target/release/murmurd"
-UI="$ROOT/ui/murmur-ui/murmur-ui"
+if [[ -x "$ROOT/daemon/target/release/murmurd" ]]; then
+    DAEMON="$ROOT/daemon/target/release/murmurd"
+    UI="$ROOT/ui/murmur-ui/murmur-ui"
+else
+    DAEMON="$ROOT/murmurd"
+    UI="$ROOT/murmur-ui"
+fi
 
 cleanup() {
     trap - INT TERM EXIT

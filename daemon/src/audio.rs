@@ -369,21 +369,7 @@ pub fn play_sound_cue(cue: SoundCue) {
 }
 
 fn find_sound_asset(filename: &str) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("assets/sounds").join(filename));
-            candidates.push(dir.join("../assets/sounds").join(filename));
-            candidates.push(dir.join("../../assets/sounds").join(filename));
-            candidates.push(dir.join("../../../assets/sounds").join(filename));
-        }
-    }
-    candidates.push(PathBuf::from("assets/sounds").join(filename));
-    candidates.push(PathBuf::from("../assets/sounds").join(filename));
-    candidates.push(
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/sounds")).join(filename),
-    );
-    candidates.into_iter().find(|p| p.is_file())
+    crate::find_bundled_asset(&format!("sounds/{filename}"))
 }
 
 /// Minimal RIFF/WAV loader (PCM `i16` or IEEE `f32`) converting to `16 kHz` mono `f32`.

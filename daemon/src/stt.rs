@@ -93,30 +93,13 @@ fn find_nemo128(model_dir: &Path) -> Result<PathBuf> {
         }
     }
 
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("assets/models/nemo128.onnx"));
-            candidates.push(dir.join("../assets/models/nemo128.onnx"));
-            candidates.push(dir.join("../../assets/models/nemo128.onnx"));
-            candidates.push(dir.join("../../../assets/models/nemo128.onnx"));
-        }
-    }
-    candidates.push(PathBuf::from("assets/models/nemo128.onnx"));
-    candidates.push(PathBuf::from("../assets/models/nemo128.onnx"));
-    candidates.push(model_dir.join("nemo128.onnx"));
-    candidates.push(PathBuf::from(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../assets/models/nemo128.onnx"
-    )));
-
-    for candidate in candidates {
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
+    let in_model_dir = model_dir.join("nemo128.onnx");
+    if in_model_dir.is_file() {
+        return Ok(in_model_dir);
     }
 
-    bail!("could not locate assets/models/nemo128.onnx")
+    crate::find_bundled_asset("models/nemo128.onnx")
+        .context("could not locate assets/models/nemo128.onnx")
 }
 
 /// Persistent in-memory `nemo-parakeet-tdt-0.6b-v2` (`int8`) inference engine.
