@@ -55,6 +55,9 @@ pub enum DaemonEvent {
         rms: f32,
         vad: bool,
     },
+    Preview {
+        text: String,
+    },
     Dismiss {
         animation: DismissAnimation,
         chars: usize,
@@ -198,6 +201,14 @@ mod tests {
         assert_eq!(
             level.to_json_line(),
             "{\"event\":\"level\",\"rms\":0.42,\"vad\":true}\n"
+        );
+
+        let preview = DaemonEvent::Preview {
+            text: "testing draft".into(),
+        };
+        assert_eq!(
+            preview.to_json_line(),
+            "{\"event\":\"preview\",\"text\":\"testing draft\"}\n"
         );
 
         let dismiss = DaemonEvent::Dismiss {

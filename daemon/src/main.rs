@@ -149,8 +149,6 @@ async fn handle_infer_output(
     stream_window_id: &mut u64,
     preview_in_flight: &mut bool,
     diff: &mut StreamDiff,
-    session_chars: &mut usize,
-    injector: &TextInjector,
     events: &EventBus,
 ) {
     match out {
@@ -161,9 +159,8 @@ async fn handle_infer_output(
         } => {
             *preview_in_flight = false;
             if sid == session_id && wid == *stream_window_id {
-                if let Some(edit) = diff.step(&text, false) {
-                    inject_edit(session_chars, edit, injector, events, "stream").await;
-                }
+                let step = diff.step(&text, false);
+                events.emit(DaemonEvent::Preview { text: step.draft });
             }
         }
         InferOutput::Commit {
@@ -172,9 +169,8 @@ async fn handle_infer_output(
             text,
         } => {
             if sid == session_id && wid == *stream_window_id {
-                if let Some(edit) = diff.step(&text, true) {
-                    inject_edit(session_chars, edit, injector, events, "commit").await;
-                }
+                let step = diff.step(&text, true);
+                events.emit(DaemonEvent::Preview { text: step.draft });
                 *stream_window_id += 1;
             }
         }
@@ -190,6 +186,10 @@ async fn main() -> Result<()> {
             .context("usage: murmurd --smoke <wav_path>")?;
         return run_smoke_test(Path::new(wav_path));
     }
+
+    let sock_path = socket_path();
+    let lock_path = sock_path.with_extension("lock");
+    let _instance_lock = acquire_instance_lock(&lock_path)?;
 
     let model_paths = ModelPaths::discover()?;
     let t0 = Instant::now();
@@ -210,7 +210,6 @@ async fn main() -> Result<()> {
     portal::spawn_global_shortcuts(cmd_tx.clone());
     let injector = TextInjector::spawn(true);
 
-    let sock_path = socket_path();
     let server_sock = sock_path.clone();
     let server_cmd_tx = cmd_tx.clone();
     let server_events = events.clone();
@@ -252,8 +251,6 @@ async fn main() -> Result<()> {
                         &mut stream_window_id,
                         &mut preview_in_flight,
                         &mut diff,
-                        &mut session_chars,
-                        &injector,
                         &events,
                     )
                     .await;
@@ -394,14 +391,26 @@ async fn main() -> Result<()> {
                                                 &mut stream_window_id,
                                                 &mut preview_in_flight,
                                                 &mut diff,
-                                                &mut session_chars,
-                                                &injector,
                                                 &events,
                                             )
                                             .await;
                                         }
-                                        if let Some(edit) = diff.step(&tail_text, true) {
-                                            inject_edit(&mut session_chars, edit, &injector, &events, "finalize").await;
+                                        let _ = diff.step(&tail_text, true);
+                                        let raw_session = diff.take_session_text();
+                                        events.emit(DaemonEvent::Preview { text: String::new() });
+
+                                        if !raw_session.is_empty() {
+                                            inject_edit(
+                                                &mut session_chars,
+                                                StreamEdit {
+                                                    backspaces: 0,
+                                                    append: raw_session,
+                                                },
+                                                &injector,
+                                                &events,
+                                                "finalize",
+                                            )
+                                            .await;
                                         }
 
                                         let total_chars = session_chars;
@@ -627,14 +636,39 @@ pub(crate) fn find_bundled_asset(rel: &str) -> Option<std::path::PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn acquire_instance_lock(lock_path: &Path) -> Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .with_context(|| format!("failed to open lock file {}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            anyhow::bail!("murmurd is already running (lock held at {})", lock_path.display());
+        }
+        Err(err) => Err(err).context("failed to acquire murmurd instance lock"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::find_bundled_asset;
+    use super::{acquire_instance_lock, find_bundled_asset};
 
     #[test]
     fn bundled_assets_discoverable() {
         assert!(find_bundled_asset("models/nemo128.onnx").is_some());
         assert!(find_bundled_asset("sounds/start.wav").is_some());
         assert!(find_bundled_asset("sounds/end.wav").is_some());
+    }
+
+    #[test]
+    fn instance_lock_prevents_second_daemon() {
+        let lock_path = std::env::temp_dir().join(format!("murmur_test_{}.lock", std::process::id()));
+        let _first = acquire_instance_lock(&lock_path).unwrap();
+        assert!(acquire_instance_lock(&lock_path).is_err());
+        let _ = std::fs::remove_file(&lock_path);
     }
 }

@@ -357,7 +357,7 @@ pub fn format_sentencepiece(token_ids: &[usize], vocab: &[String]) -> String {
     sanitize_transcript(&out)
 }
 
-/// Deterministic cleanup for common Parakeet TDT decoding glitches.
+/// Deterministic cleanup for common Parakeet TDT decoding glitches and spoken formatting commands.
 pub fn sanitize_transcript(raw: &str) -> String {
     let filtered = filter_and_normalize_ws(raw);
     if filtered.is_empty() {
@@ -368,8 +368,9 @@ pub fn sanitize_transcript(raw: &str) -> String {
     if cleaned.is_empty() {
         return String::new();
     }
-    let out = fix_punctuation_spacing_post(&cleaned);
-    if out.chars().any(|c| c.is_alphanumeric()) {
+    let spaced = fix_punctuation_spacing_post(&cleaned);
+    let out = apply_spoken_formatting_commands(&spaced);
+    if out.chars().any(|c| c.is_alphanumeric() || c == '\n') {
         out
     } else {
         String::new()
@@ -609,13 +610,106 @@ fn fix_punctuation_spacing_post(s: &str) -> String {
     out
 }
 
-/// Incremental character-diff streaming tracker with a locked prefix and 2-word editable tail.
+fn is_noun_determiner(core_lower: &str) -> bool {
+    matches!(
+        core_lower,
+        "a" | "an"
+            | "the"
+            | "this"
+            | "that"
+            | "my"
+            | "your"
+            | "our"
+            | "their"
+            | "his"
+            | "her"
+            | "one"
+            | "two"
+            | "every"
+            | "each"
+    )
+}
+
+/// Converts spoken `"new line"` / `"new paragraph"` commands into `\n` / `\n\n` while avoiding noun phrases like `"a new line of code"`.
+fn apply_spoken_formatting_commands(s: &str) -> String {
+    let tokens: Vec<&str> = s.split(' ').filter(|t| !t.is_empty()).collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut cap_next = false;
+
+    while i < tokens.len() {
+        if i + 1 < tokens.len() {
+            let (l1, c1, t1) = split_token_edges(tokens[i]);
+            let (l2, c2, t2) = split_token_edges(tokens[i + 1]);
+            let c1_l = c1.to_ascii_lowercase();
+            let c2_l = c2.to_ascii_lowercase();
+            let is_nl_cmd = l1.is_empty()
+                && t1.is_empty()
+                && l2.is_empty()
+                && c1_l == "new"
+                && (c2_l == "line" || c2_l == "paragraph");
+
+            if is_nl_cmd {
+                let prev_punct = i == 0
+                    || tokens[i - 1]
+                        .chars()
+                        .last()
+                        .is_some_and(|c| matches!(c, ',' | '.' | '?' | '!' | ';' | ':'));
+                let prev_det = i > 0 && {
+                    let (_, pc, pt) = split_token_edges(tokens[i - 1]);
+                    pt.is_empty() && is_noun_determiner(&pc.to_ascii_lowercase())
+                };
+                let next_punct_or_end = i + 2 == tokens.len() || !t2.is_empty();
+
+                if !prev_det && (prev_punct || next_punct_or_end) {
+                    // Strip trailing comma/space right before the command; preserve .?!
+                    while out.ends_with(' ') || out.ends_with(',') {
+                        out.pop();
+                    }
+                    out.push_str(if c2_l == "paragraph" { "\n\n" } else { "\n" });
+                    cap_next = true;
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push(' ');
+        }
+        let tok = tokens[i];
+        if cap_next {
+            let mut pushed = false;
+            for ch in tok.chars() {
+                if !pushed && ch.is_ascii_lowercase() {
+                    out.push(ch.to_ascii_uppercase());
+                    pushed = true;
+                } else {
+                    if ch.is_alphanumeric() {
+                        pushed = true;
+                    }
+                    out.push(ch);
+                }
+            }
+            cap_next = false;
+        } else {
+            out.push_str(tok);
+        }
+        i += 1;
+    }
+
+    out
+}
+
+/// Incremental streaming tracker: locks agreed words into `session_text` for the drop-down pill and final rewrite.
 #[derive(Default)]
 pub struct StreamDiff {
     locked_stems: Vec<String>,
     prev_tail_words: Vec<String>,
-    emitted_tail: String,
-    has_prior_window_output: bool,
+    session_text: String,
+    window_injected_chars: usize,
+    window_history: Vec<usize>,
+    prev_ended_with_newline: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -624,91 +718,202 @@ pub struct StreamEdit {
     pub append: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StreamStep {
+    pub edit: Option<StreamEdit>,
+    pub draft: String,
+}
+
 impl StreamDiff {
     pub fn reset_session(&mut self) {
         self.locked_stems.clear();
         self.prev_tail_words.clear();
-        self.emitted_tail.clear();
-        self.has_prior_window_output = false;
+        self.session_text.clear();
+        self.window_injected_chars = 0;
+        self.window_history.clear();
+        self.prev_ended_with_newline = false;
     }
 
-    pub fn finish_window(&mut self) {
-        if !self.locked_stems.is_empty() || !self.emitted_tail.is_empty() {
-            self.has_prior_window_output = true;
+    pub fn take_session_text(&mut self) -> String {
+        let out = std::mem::take(&mut self.session_text);
+        self.reset_session();
+        out
+    }
+
+    fn apply_to_session(&mut self, edit: &StreamEdit) {
+        for _ in 0..edit.backspaces {
+            self.session_text.pop();
         }
+        self.session_text.push_str(&edit.append);
+    }
+
+    fn reset_window(&mut self) {
         self.locked_stems.clear();
         self.prev_tail_words.clear();
-        self.emitted_tail.clear();
+        self.window_injected_chars = 0;
     }
 
-    /// Computes minimal `(backspaces, append)` edit bounded to the unlocked tail.
-    pub fn step(&mut self, hyp_text: &str, is_final_window: bool) -> Option<StreamEdit> {
-        let mut core = hyp_text.trim();
-        if !is_final_window {
-            // Avoid typing and backspacing the dummy trailing '.' pv2 appends to partial clips.
-            core = core.strip_suffix('.').unwrap_or(core).trim_end();
+    fn has_prior_output(&self) -> bool {
+        !self.window_history.is_empty() || self.window_injected_chars > 0
+    }
+
+    /// Computes next `(app_edit, pill_text)` step and updates buffered `session_text`.
+    pub fn step(&mut self, hyp_text: &str, is_final_window: bool) -> StreamStep {
+        let mut core = hyp_text.trim_matches(' ');
+        if !is_final_window && !core.ends_with('\n') {
+            // Avoid locking/emitting the dummy trailing '.' pv2 appends to partial clips.
+            core = core.strip_suffix('.').unwrap_or(core).trim_end_matches(' ');
         }
 
-        let curr_words: Vec<String> = core.split_whitespace().map(ToOwned::to_owned).collect();
+        if let Some((before_empty, after_text)) = split_scratch_that(core) {
+            if !is_final_window {
+                return StreamStep {
+                    edit: None,
+                    draft: self.session_text.clone(),
+                };
+            }
+            let bs = if before_empty && self.window_injected_chars == 0 {
+                self.window_history.pop().unwrap_or(0)
+            } else {
+                self.window_injected_chars
+            };
+            self.reset_window();
+            let after_tokens = tokenize_words(after_text);
+            let append = if after_tokens.is_empty() {
+                String::new()
+            } else {
+                format_tokens(&after_tokens, !self.window_history.is_empty())
+            };
+            if !append.is_empty() {
+                self.window_history.push(append.chars().count());
+                self.prev_ended_with_newline = append.ends_with('\n');
+            } else {
+                self.prev_ended_with_newline = false;
+            }
+            let edit = if bs == 0 && append.is_empty() {
+                None
+            } else {
+                let e = StreamEdit {
+                    backspaces: bs,
+                    append,
+                };
+                self.apply_to_session(&e);
+                Some(e)
+            };
+            return StreamStep {
+                edit,
+                draft: self.session_text.clone(),
+            };
+        }
+
+        let curr_words = tokenize_words(core);
         if curr_words.is_empty() {
             if is_final_window {
-                self.finish_window();
+                if self.window_injected_chars > 0 {
+                    self.window_history.push(self.window_injected_chars);
+                }
+                self.reset_window();
             }
-            return None;
+            return StreamStep {
+                edit: None,
+                draft: self.session_text.clone(),
+            };
         }
 
         let tail_start = self.aligned_after_locked(&curr_words);
         let curr_tail_words = &curr_words[tail_start..];
         if curr_tail_words.is_empty() && !is_final_window {
-            return None;
+            return StreamStep {
+                edit: None,
+                draft: self.session_text.clone(),
+            };
         }
-
-        let has_prefix = self.has_prior_window_output || !self.locked_stems.is_empty();
-        let tail_str = curr_tail_words.join(" ");
-        let attaches = tail_str
-            .chars()
-            .next()
-            .is_some_and(|c| is_attaching_punct(c) || matches!(c, '\'' | '’' | ')'));
-        let target_tail = if tail_str.is_empty() {
-            String::new()
-        } else if has_prefix && !attaches {
-            format!(" {tail_str}")
-        } else {
-            tail_str
-        };
-
-        let edit = compute_edit(&self.emitted_tail, &target_tail);
-        self.emitted_tail = target_tail;
 
         if is_final_window {
-            self.finish_window();
-        } else {
-            // Lock stabilized prefix words once 2 consecutive previews agree and >= 2 words follow.
-            let max_lock = curr_tail_words.len().saturating_sub(2);
-            let mut lock_cnt = 0usize;
-            while lock_cnt < max_lock
-                && lock_cnt < self.prev_tail_words.len()
-                && curr_tail_words[lock_cnt] == self.prev_tail_words[lock_cnt]
-            {
-                lock_cnt += 1;
+            let append = format_tokens(
+                curr_tail_words,
+                self.has_prior_output() && !self.prev_ended_with_newline,
+            );
+            let total_win = self.window_injected_chars + append.chars().count();
+            if total_win > 0 {
+                self.window_history.push(total_win);
             }
-            if lock_cnt > 0 {
-                for w in &curr_tail_words[..lock_cnt] {
-                    self.locked_stems.push(word_stem(w));
-                }
-                let rem = &curr_tail_words[lock_cnt..];
-                self.emitted_tail = if rem.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {}", rem.join(" "))
-                };
-                self.prev_tail_words = rem.to_vec();
+            if !append.is_empty() {
+                self.prev_ended_with_newline = append.ends_with('\n');
+            }
+            self.reset_window();
+            let edit = if append.is_empty() {
+                None
             } else {
-                self.prev_tail_words = curr_tail_words.to_vec();
+                let e = StreamEdit {
+                    backspaces: 0,
+                    append,
+                };
+                self.apply_to_session(&e);
+                Some(e)
+            };
+            let corrected = apply_self_corrections(&self.session_text);
+            if corrected != self.session_text {
+                self.session_text = corrected;
+                self.window_history.clear();
+                let chars = self.session_text.chars().count();
+                if chars > 0 {
+                    self.window_history.push(chars);
+                }
+                self.prev_ended_with_newline = self.session_text.ends_with('\n');
             }
+            return StreamStep {
+                edit,
+                draft: self.session_text.clone(),
+            };
         }
 
-        edit
+        // Lock stabilized prefix words once 2 consecutive previews agree and >= 2 words follow.
+        let max_lock = curr_tail_words.len().saturating_sub(2);
+        let mut lock_cnt = 0usize;
+        while lock_cnt < max_lock
+            && lock_cnt < self.prev_tail_words.len()
+            && curr_tail_words[lock_cnt] == self.prev_tail_words[lock_cnt]
+        {
+            lock_cnt += 1;
+        }
+
+        if lock_cnt > 0 {
+            let locked_slice = &curr_tail_words[..lock_cnt];
+            let append = format_tokens(
+                locked_slice,
+                self.has_prior_output() && !self.prev_ended_with_newline,
+            );
+            for w in locked_slice {
+                self.locked_stems.push(word_stem(w));
+            }
+            if !append.is_empty() {
+                self.window_injected_chars += append.chars().count();
+                self.prev_ended_with_newline = append.ends_with('\n');
+            }
+            let rem = &curr_tail_words[lock_cnt..];
+            self.prev_tail_words = rem.to_vec();
+            let edit = if append.is_empty() {
+                None
+            } else {
+                let e = StreamEdit {
+                    backspaces: 0,
+                    append,
+                };
+                self.apply_to_session(&e);
+                Some(e)
+            };
+            StreamStep {
+                edit,
+                draft: self.session_text.clone(),
+            }
+        } else {
+            self.prev_tail_words = curr_tail_words.to_vec();
+            StreamStep {
+                edit: None,
+                draft: self.session_text.clone(),
+            }
+        }
     }
 
     fn aligned_after_locked(&self, curr_words: &[String]) -> usize {
@@ -758,44 +963,335 @@ impl StreamDiff {
             }
         }
 
-        // Bridge anchor on first unlocked word if last locked stem itself revised (e.g. "Is this" -> "It's").
-        if let Some(first_tail) = self.prev_tail_words.first() {
-            let first_stem = word_stem(first_tail);
-            let t_lo = n.saturating_sub(2);
-            let t_hi = (n + 2).min(curr_words.len());
+        // Penultimate locked stem + possible contracted revision of last locked stem (e.g. "what I" -> "what I'm").
+        if n >= 2 {
+            let penult = &self.locked_stems[n - 2];
+            let last = &self.locked_stems[n - 1];
+            for i in (lo..hi).rev() {
+                if &word_stem(&curr_words[i]) == penult {
+                    let next_looks_like_rev = curr_words.get(i + 1).is_some_and(|w| {
+                        let st = word_stem(w);
+                        !st.is_empty() && last.chars().next() == st.chars().next()
+                    });
+                    return (i + if next_looks_like_rev { 2 } else { 1 }).min(curr_words.len());
+                }
+            }
+        }
+
+        // Bridge anchor on any unlocked tail word if locked suffix revised together.
+        for tail_w in &self.prev_tail_words {
+            let tail_stem = word_stem(tail_w);
+            if tail_stem.is_empty() {
+                continue;
+            }
+            let t_lo = n.saturating_sub(3);
+            let t_hi = (n + 3).min(curr_words.len());
             for i in (t_lo..t_hi).rev() {
-                if word_stem(&curr_words[i]) == first_stem {
+                if word_stem(&curr_words[i]) == tail_stem {
                     return i;
                 }
             }
         }
 
-        n.min(curr_words.len())
+        // Conservative prefix match fallback: never jump past words if prefix shrank.
+        let mut matched = 0usize;
+        while matched < n && matched < curr_words.len() && word_stem(&curr_words[matched]) == self.locked_stems[matched] {
+            matched += 1;
+        }
+        matched
     }
 }
 
+fn word_spans(s: &str) -> Vec<(usize, usize, &str)> {
+    let mut v = Vec::new();
+    let mut start = None;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s_idx) = start.take() {
+                v.push((s_idx, idx, &s[s_idx..idx]));
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(s_idx) = start {
+        v.push((s_idx, s.len(), &s[s_idx..]));
+    }
+    v
+}
+
+fn split_scratch_that(core: &str) -> Option<(bool, &str)> {
+    let words = word_spans(core);
+    for i in (0..words.len().saturating_sub(1)).rev() {
+        let (l1, c1, t1) = split_token_edges(words[i].2);
+        let (l2, c2, _) = split_token_edges(words[i + 1].2);
+        if l1.is_empty()
+            && t1.is_empty()
+            && l2.is_empty()
+            && c1.eq_ignore_ascii_case("scratch")
+            && c2.eq_ignore_ascii_case("that")
+        {
+            let before_empty = words[..i].iter().all(|w| split_token_edges(w.2).1.is_empty());
+            let after = core[words[i + 1].1..].trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':')
+            });
+            return Some((before_empty, after));
+        }
+    }
+    None
+}
+
+fn is_digits_only(core: &str) -> bool {
+    !core.is_empty() && core.chars().all(|c| c.is_ascii_digit())
+}
+
+fn starts_upper_word(core: &str) -> bool {
+    core.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+fn token_type_match(a: &str, b: &str) -> bool {
+    let (_, ca, _) = split_token_edges(a);
+    let (_, cb, _) = split_token_edges(b);
+    if ca.is_empty() || cb.is_empty() {
+        return false;
+    }
+    (is_digits_only(ca) && is_digits_only(cb))
+        || (starts_upper_word(ca) && starts_upper_word(cb) && !ca.eq_ignore_ascii_case("i"))
+}
+
+fn find_best_splice(
+    before_words: &[(usize, usize, &str)],
+    after_words: &[(usize, usize, &str)],
+) -> (usize, f32) {
+    if before_words.is_empty() || after_words.is_empty() {
+        return (0, 0.0);
+    }
+    let a_stems: Vec<String> = after_words.iter().map(|w| word_stem(w.2)).collect();
+    let a_len = after_words.len();
+    let mut best_k = 0usize;
+    let mut best_score = f32::NEG_INFINITY;
+
+    for k in 0..before_words.len() {
+        let rep = &before_words[k..];
+        let r_len = rep.len();
+        let r_stems: Vec<String> = rep.iter().map(|w| word_stem(w.2)).collect();
+
+        let mut score = 0.0_f32;
+        if !r_stems[0].is_empty() && r_stems[0] == a_stems[0] {
+            score += 4.0;
+        }
+        if r_len >= 2
+            && a_len >= 2
+            && !r_stems[r_len - 1].is_empty()
+            && r_stems[r_len - 1] == a_stems[a_len - 1]
+        {
+            score += 3.0;
+        }
+        let shared = a_stems
+            .iter()
+            .filter(|s| !s.is_empty() && r_stems.contains(s))
+            .count();
+        score += (shared as f32) * 2.0;
+
+        if r_len == 1 && a_len == 1 && token_type_match(rep[0].2, after_words[0].2) {
+            score += 2.5;
+        } else if r_len >= 1
+            && a_len >= 1
+            && (r_len as isize - a_len as isize).abs() <= 1
+            && token_type_match(rep[r_len - 1].2, after_words[a_len - 1].2)
+        {
+            score += 1.5;
+        }
+
+        score -= 0.35 * (r_len as f32 - a_len as f32).abs();
+        if score > best_score {
+            best_score = score;
+            best_k = k;
+        }
+    }
+    (best_k, best_score)
+}
+
+/// Resolves spoken self-correction cues (`"no, wait"`, `"no, actually"`, `"wait, no"`, `"actually, no"`, `"or rather"`, and anchored `"I mean"`) using word/type similarity to splice cleanly inside the preceding sentence.
+fn apply_self_corrections(s: &str) -> String {
+    let mut cur = s.to_string();
+    let mut search_from_word = 1usize;
+
+    loop {
+        let words = word_spans(&cur);
+        let mut hit = None;
+        for i in search_from_word..words.len().saturating_sub(1) {
+            let (l1, c1, t1) = split_token_edges(words[i].2);
+            let (l2, c2, t2) = split_token_edges(words[i + 1].2);
+            if !l1.is_empty() || !l2.is_empty() || !(t1.is_empty() || t1 == ",") {
+                continue;
+            }
+            let is_strong = (c1.eq_ignore_ascii_case("no")
+                && (c2.eq_ignore_ascii_case("wait") || c2.eq_ignore_ascii_case("actually")))
+                || ((c1.eq_ignore_ascii_case("wait") || c1.eq_ignore_ascii_case("actually"))
+                    && c2.eq_ignore_ascii_case("no"))
+                || (c1.eq_ignore_ascii_case("or") && c2.eq_ignore_ascii_case("rather"));
+            let is_soft = (c1.eq_ignore_ascii_case("i") && c2.eq_ignore_ascii_case("mean"))
+                && t1.is_empty();
+            if !is_strong && !is_soft {
+                continue;
+            }
+            let prev_punct = words[i - 1]
+                .2
+                .chars()
+                .last()
+                .is_some_and(|c| matches!(c, ',' | '.' | '?' | '!' | ';' | ':'));
+            let next_punct_or_end = !t2.is_empty() || i + 2 == words.len();
+            if prev_punct || next_punct_or_end {
+                hit = Some((i, words[i].0, words[i + 1].1, is_soft));
+                break;
+            }
+        }
+        let Some((cue_word_idx, cue_start, cue_end, is_soft)) = hit else {
+            break;
+        };
+
+        let before_raw = cur[..cue_start].trim_end();
+        let before_trimmed = before_raw.trim_end_matches(|c: char| matches!(c, '.' | '?' | '!' | ',' | ';'));
+        let sent_start = before_trimmed
+            .rfind(|c: char| matches!(c, '.' | '?' | '!' | '\n'))
+            .map(|p| p + before_trimmed[p..].chars().next().map_or(1, char::len_utf8))
+            .unwrap_or(0);
+        let keep_head = before_raw[..sent_start].trim_end_matches(' ');
+        let last_sentence = before_raw[sent_start..].trim_start();
+        let last_words = word_spans(last_sentence);
+
+        let after_all = cur[cue_end..].trim_start_matches(|c: char| {
+            matches!(c, ' ' | ',' | '.' | ';' | ':')
+        });
+        let clause_end = after_all
+            .find(|c: char| matches!(c, '.' | '?' | '!' | '\n'))
+            .map(|p| p + after_all[p..].chars().next().map_or(1, char::len_utf8))
+            .unwrap_or(after_all.len());
+        let after_clause = after_all[..clause_end].trim_end_matches(' ');
+        let after_rest = &after_all[clause_end..];
+        let after_words = word_spans(after_clause);
+
+        let (best_k, best_score) = find_best_splice(&last_words, &after_words);
+        let min_score = if is_soft { 3.0 } else { 2.0 };
+        if is_soft && best_score < min_score {
+            search_from_word = cue_word_idx + 2;
+            continue;
+        }
+        let splice_k = if best_score >= min_score { best_k } else { 0 };
+        let splice_byte = if splice_k < last_words.len() {
+            last_words[splice_k].0
+        } else {
+            last_sentence.len()
+        };
+        let kept_tail = last_sentence[..splice_byte].trim_end();
+
+        // Preserve trailing '?' from replaced question clause if replacement ended with '.'.
+        let replaced_ended_q = last_sentence.trim_end().ends_with('?');
+        let mut adjusted_clause = after_clause.to_string();
+        if splice_k > 0 && replaced_ended_q && adjusted_clause.ends_with('.') {
+            adjusted_clause.pop();
+            adjusted_clause.push('?');
+        }
+
+        // Match lowercase mid-sentence splice if replaced word started lowercase and kept_tail has no sentence break.
+        if splice_k > 0 && !kept_tail.is_empty() && !kept_tail.ends_with(|c: char| matches!(c, '.' | '?' | '!' | '\n')) {
+            let (_, rep_core, _) = split_token_edges(last_words[splice_k].2);
+            let first_rep_lower = rep_core.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+            if first_rep_lower {
+                let first_word_len = after_words.first().map(|w| w.2.len()).unwrap_or(0);
+                let first_word = &adjusted_clause[..first_word_len.min(adjusted_clause.len())];
+                let is_pronoun_i = first_word == "I" || first_word.starts_with("I'") || first_word.starts_with("I’");
+                if !is_pronoun_i {
+                    let mut chars = adjusted_clause.chars();
+                    if let Some(first) = chars.next() {
+                        if first.is_ascii_uppercase() {
+                            adjusted_clause = format!("{}{}", first.to_ascii_lowercase(), chars.as_str());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut next = String::with_capacity(cur.len());
+        next.push_str(keep_head);
+        if !kept_tail.is_empty() {
+            if !next.is_empty() && !next.ends_with('\n') {
+                next.push(' ');
+            }
+            next.push_str(kept_tail);
+        }
+        if !adjusted_clause.is_empty() {
+            if !next.is_empty() && !next.ends_with('\n') {
+                next.push(' ');
+            }
+            let need_cap = next.is_empty()
+                || next.ends_with('\n')
+                || next.trim_end().ends_with(|c: char| matches!(c, '.' | '?' | '!'));
+            let mut capped = !need_cap;
+            for ch in adjusted_clause.chars() {
+                if !capped && ch.is_ascii_lowercase() {
+                    next.push(ch.to_ascii_uppercase());
+                    capped = true;
+                } else {
+                    if ch.is_alphanumeric() {
+                        capped = true;
+                    }
+                    next.push(ch);
+                }
+            }
+        }
+        next.push_str(after_rest);
+        cur = next;
+        search_from_word = 1;
+    }
+    cur
+}
+
+fn tokenize_words(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (i, line_part) in s.split('\n').enumerate() {
+        if i > 0 {
+            if let Some(last) = out.last_mut().filter(|p| p.as_str() == "\n") {
+                last.push('\n');
+            } else {
+                out.push("\n".to_string());
+            }
+        }
+        for w in line_part.split(' ').filter(|w| !w.is_empty()) {
+            out.push(w.to_string());
+        }
+    }
+    out
+}
+
+fn format_tokens(tokens: &[String], need_leading_space: bool) -> String {
+    let mut out = String::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let attaches = tok
+            .chars()
+            .next()
+            .is_some_and(|c| c == '\n' || is_attaching_punct(c) || matches!(c, '\'' | '’' | ')'));
+        if idx == 0 {
+            if need_leading_space && !attaches {
+                out.push(' ');
+            }
+        } else if !attaches && !out.ends_with('\n') {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
 fn word_stem(w: &str) -> String {
+    if w.starts_with('\n') {
+        return w.to_string();
+    }
     w.chars()
         .filter(|c| c.is_alphanumeric() || *c == '\'')
         .flat_map(char::to_lowercase)
         .collect()
-}
-
-pub fn compute_edit(emitted: &str, target: &str) -> Option<StreamEdit> {
-    let mut byte_off = 0usize;
-    for (ec, tc) in emitted.chars().zip(target.chars()) {
-        if ec != tc {
-            break;
-        }
-        byte_off += ec.len_utf8();
-    }
-    let backspaces = emitted[byte_off..].chars().count();
-    let append = target[byte_off..].to_string();
-    if backspaces == 0 && append.is_empty() {
-        None
-    } else {
-        Some(StreamEdit { backspaces, append })
-    }
 }
 
 #[cfg(test)]
@@ -827,45 +1323,139 @@ mod tests {
     }
 
     #[test]
-    fn stream_diff_revises_with_backspaces_and_handles_utf8() {
+    fn stream_diff_keeps_draft_in_pill_and_streams_locked_zero_backspaces() {
         let mut sd = StreamDiff::default();
+        // First preview emits nothing to app or pill until words agree.
         assert_eq!(
             sd.step("Is this a fixed.", false),
-            Some(StreamEdit {
-                backspaces: 0,
-                append: "Is this a fixed".into(),
-            })
+            StreamStep {
+                edit: None,
+                draft: String::new(),
+            }
         );
-        // Second hop agrees on "Is this a" and leaves 2 words ("fixed?") editable; locks "Is this".
+        // Second hop agrees on "Is this a" -> locks "Is this" into app and pill!
         assert_eq!(
             sd.step("Is this a fixed?", false),
-            Some(StreamEdit {
-                backspaces: 0,
-                append: "?".into(),
-            })
+            StreamStep {
+                edit: Some(StreamEdit {
+                    backspaces: 0,
+                    append: "Is this".into(),
+                }),
+                draft: "Is this".into(),
+            }
         );
-        // Even if "Is this" contracts to "It's", locked prefix prevents backspacing past "a"!
+        // Finalize flushes remaining words after locked prefix with zero backspaces.
         assert_eq!(
             sd.step("It's a fixed time interval?", true),
-            Some(StreamEdit {
-                backspaces: 1,
-                append: " time interval?".into(),
-            })
+            StreamStep {
+                edit: Some(StreamEdit {
+                    backspaces: 0,
+                    append: " a fixed time interval?".into(),
+                }),
+                draft: "Is this a fixed time interval?".into(),
+            }
         );
-        // Next window adds leading space; UTF-8 smart quote backspaces 1 char, not 3 bytes.
+        // Next window adds leading space only when finalized or locked.
         assert_eq!(
             sd.step("It’s", false),
-            Some(StreamEdit {
-                backspaces: 0,
-                append: " It’s".into(),
-            })
+            StreamStep {
+                edit: None,
+                draft: "Is this a fixed time interval?".into(),
+            }
         );
         assert_eq!(
             sd.step("It's good.", true),
+            StreamStep {
+                edit: Some(StreamEdit {
+                    backspaces: 0,
+                    append: " It's good.".into(),
+                }),
+                draft: "Is this a fixed time interval? It's good.".into(),
+            }
+        );
+        assert_eq!(
+            sd.take_session_text(),
+            "Is this a fixed time interval? It's good."
+        );
+    }
+
+    #[test]
+    fn stream_diff_preserves_words_when_locked_prefix_contracts() {
+        let mut sd = StreamDiff::default();
+        assert_eq!(sd.step("Okay so see what I am", false).edit, None);
+        assert_eq!(
+            sd.step("Okay so see what I am seeing", false).edit,
             Some(StreamEdit {
-                backspaces: 2,
-                append: "'s good.".into(),
+                backspaces: 0,
+                append: "Okay so see what I".into(),
             })
+        );
+        // Locked prefix shrinks ("so" dropped) AND last locked word contracts ("I" -> "I'm"):
+        // alignment must NOT skip "seeing"!
+        assert_eq!(
+            sd.step("Okay see what I'm seeing is good.", true),
+            StreamStep {
+                edit: Some(StreamEdit {
+                    backspaces: 0,
+                    append: " seeing is good.".into(),
+                }),
+                draft: "Okay so see what I seeing is good.".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn stream_diff_scratch_that_undoes_current_and_previous_windows() {
+        let mut sd = StreamDiff::default();
+        assert_eq!(
+            sd.step("First line.", true),
+            StreamStep {
+                edit: Some(StreamEdit {
+                    backspaces: 0,
+                    append: "First line.".into(),
+                }),
+                draft: "First line.".into(),
+            }
+        );
+        // Standalone "Scratch that." erases the previous committed window (11 chars) without flashing raw text.
+        assert_eq!(
+            sd.step("Scratch that.", false),
+            StreamStep {
+                edit: None,
+                draft: "First line.".into(),
+            }
+        );
+        assert_eq!(
+            sd.step("Scratch that.", true),
+            StreamStep {
+                edit: Some(StreamEdit {
+                    backspaces: 11,
+                    append: String::new(),
+                }),
+                draft: String::new(),
+            }
+        );
+        // Intra-window "scratch that" after locked words erases only that window's locked chars.
+        assert_eq!(sd.step("Alpha beta gamma delta", false).edit, None);
+        assert_eq!(
+            sd.step("Alpha beta gamma epsilon", false),
+            StreamStep {
+                edit: Some(StreamEdit {
+                    backspaces: 0,
+                    append: "Alpha beta".into(),
+                }),
+                draft: "Alpha beta".into(),
+            }
+        );
+        assert_eq!(
+            sd.step("Alpha beta scratch that. Fresh start.", true),
+            StreamStep {
+                edit: Some(StreamEdit {
+                    backspaces: 10,
+                    append: "Fresh start.".into(),
+                }),
+                draft: "Fresh start.".into(),
+            }
         );
     }
 
@@ -883,7 +1473,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_transcript_cleans_glitches() {
+    fn sanitize_transcript_cleans_glitches_and_spoken_newlines() {
         assert_eq!(
             sanitize_transcript("  um ,  i  think   it 's  the the  best .  "),
             "I think it's the best."
@@ -898,24 +1488,94 @@ mod tests {
         );
         assert_eq!(sanitize_transcript("uh... , . -"), "");
         assert_eq!(sanitize_transcript("i'm 50 % sure"), "I'm 50% sure");
+        assert_eq!(
+            sanitize_transcript("hello world, new line, how are you?"),
+            "Hello world\nHow are you?"
+        );
+        assert_eq!(
+            sanitize_transcript("first paragraph. new paragraph. second paragraph."),
+            "First paragraph.\n\nSecond paragraph."
+        );
+        assert_eq!(
+            sanitize_transcript("this is a new line of code and the new line."),
+            "This is a new line of code and the new line."
+        );
+        assert_eq!(sanitize_transcript("new line."), "\n");
     }
 
     #[test]
-    fn stream_diff_attaches_punct_without_leading_space() {
+    fn stream_diff_attaches_punct_and_newlines_without_leading_space() {
         let mut sd = StreamDiff::default();
         assert_eq!(
-            sd.step("Hello world.", true),
-            Some(StreamEdit {
-                backspaces: 0,
-                append: "Hello world.".into(),
-            })
+            sd.step("Hello world", true),
+            StreamStep {
+                edit: Some(StreamEdit {
+                    backspaces: 0,
+                    append: "Hello world".into(),
+                }),
+                draft: "Hello world".into(),
+            }
         );
         assert_eq!(
             sd.step("!", true),
-            Some(StreamEdit {
-                backspaces: 0,
-                append: "!".into(),
-            })
+            StreamStep {
+                edit: Some(StreamEdit {
+                    backspaces: 0,
+                    append: "!".into(),
+                }),
+                draft: "Hello world!".into(),
+            }
+        );
+        assert_eq!(
+            sd.step("\nNext line.", true),
+            StreamStep {
+                edit: Some(StreamEdit {
+                    backspaces: 0,
+                    append: "\nNext line.".into(),
+                }),
+                draft: "Hello world!\nNext line.".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn self_correction_cues_drop_preceding_clause_only() {
+        let mut sd = StreamDiff::default();
+        assert_eq!(
+            sd.step(
+                "What I would like to know is how do you know me? And I would like to know how well do you study? No, wait, how nicely do you study.",
+                true
+            )
+            .draft,
+            "What I would like to know is how do you know me? And I would like to know how nicely do you study?"
+        );
+        assert_eq!(
+            apply_self_corrections("Meet at 3, no, actually, meet at 4. Bring a laptop."),
+            "Meet at 4. Bring a laptop."
+        );
+        assert_eq!(
+            apply_self_corrections("Meet at 3, I mean, at 4."),
+            "Meet at 4."
+        );
+        assert_eq!(
+            apply_self_corrections("Use the blue button, wait, no, red button."),
+            "Use the red button."
+        );
+        assert_eq!(
+            apply_self_corrections("Okay, I'll call John, no, wait, Sarah."),
+            "Okay, I'll call Sarah."
+        );
+        assert_eq!(
+            apply_self_corrections("It's pretty cool, I mean, I like it."),
+            "It's pretty cool, I mean, I like it."
+        );
+        assert_eq!(
+            apply_self_corrections("Actually, no, I think that works."),
+            "Actually, no, I think that works."
+        );
+        assert_eq!(
+            apply_self_corrections("I have no wait time at all."),
+            "I have no wait time at all."
         );
     }
 }
