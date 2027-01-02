@@ -1,0 +1,14 @@
+[Unit]
+Description=Murmur local voice-to-text dictation daemon
+PartOf=graphical-session.target
+After=plasma-workspace-wayland.target xdg-desktop-portal.service pipewire.service
+
+[Service]
+Type=simple
+ExecStart=@BINDIR@/murmur-run
+SuccessExitStatus=143
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=plasma-workspace-wayland.target

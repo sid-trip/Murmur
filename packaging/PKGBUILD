@@ -1,0 +1,65 @@
+# Maintainer: Siddhant <siddhant.tripathy.dev@gmail.com>
+pkgname=murmur
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Local-first Wayland voice-to-text dictation daemon with a liquid-glass Dynamic Island HUD'
+arch=('x86_64')
+url='https://github.com/sid-trip/Murmur'
+license=('GPL-2.0-or-later')
+depends=(
+  'alsa-lib'
+  'kconfig'
+  'kcoreaddons'
+  'kwin'
+  'kwindowsystem'
+  'layer-shell-qt'
+  'libepoxy'
+  'libpipewire'
+  'libxkbcommon'
+  'pipewire-audio'
+  'qt6-base'
+  'qt6-declarative'
+  'wayland'
+  'wl-clipboard'
+  'xdg-desktop-portal'
+)
+makedepends=(
+  'cargo'
+  'clang'
+  'cmake'
+  'extra-cmake-modules'
+  'qt6-shadertools'
+  'rust'
+  'vulkan-headers'
+)
+install='murmur.install'
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$srcdir/$pkgname-$pkgver"
+  cargo fetch --locked --manifest-path daemon/Cargo.toml
+}
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  cargo build --release --locked --manifest-path daemon/Cargo.toml
+  (
+    cd ui/murmur-ui
+    qmake6 murmur-ui.pro
+    make -j"$(nproc)"
+  )
+  cmake -S ui/murmur_glass -B ui/murmur_glass/build -DCMAKE_BUILD_TYPE=Release -Wno-dev
+  cmake --build ui/murmur_glass/build -j"$(nproc)"
+}
+
+check() {
+  cd "$srcdir/$pkgname-$pkgver"
+  cargo test --locked --manifest-path daemon/Cargo.toml
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  ./install.sh --prefix /usr --destdir "$pkgdir" --no-build
+}

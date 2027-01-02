@@ -1,0 +1,11 @@
+post_install() {
+  echo "==> Enable the user daemon in KDE Plasma Wayland:"
+  echo "    systemctl --user enable --now murmur.service"
+  echo "==> Log out and back into Plasma Wayland so kwin_wayland loads murmur_glass.so."
+  echo "==> Place istupakov/parakeet-tdt-0.6b-v2-onnx in ~/.cache/huggingface/hub or set MURMUR_MODEL_DIR."
+}
+
+post_upgrade() {
+  echo "==> Restart the user daemon and relogin Plasma if murmur_glass.so changed:"
+  echo "    systemctl --user restart murmur.service"
+}
