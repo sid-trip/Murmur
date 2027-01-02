@@ -14,6 +14,7 @@ class MurmurBridge : public QObject
     Q_PROPERTY(QString errorCode READ errorCode NOTIFY errorChanged)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorChanged)
     Q_PROPERTY(bool connected READ connected NOTIFY connectedChanged)
+    Q_PROPERTY(QString previewText READ previewText NOTIFY previewTextChanged)
 
 public:
     explicit MurmurBridge(const QString &socketPath = QString(),
@@ -27,6 +28,7 @@ public:
     QString errorCode() const { return m_errorCode; }
     QString errorMessage() const { return m_errorMessage; }
     bool connected() const { return m_connected; }
+    QString previewText() const { return m_previewText; }
 
     void start();
 
@@ -37,6 +39,7 @@ Q_SIGNALS:
     void vadChanged();
     void errorChanged();
     void connectedChanged();
+    void previewTextChanged();
     void dismissRequested(const QString &animation, int chars);
     void errorPulseRequested(const QString &code, const QString &message);
 
@@ -51,6 +54,7 @@ private Q_SLOTS:
 private:
     void handleLine(const QByteArray &line);
     void setState(const QString &state, const QString &reason);
+    void setPreviewText(const QString &text);
     void scheduleReconnect();
 
     QString m_socketPath;
@@ -69,4 +73,5 @@ private:
     QString m_errorCode;
     QString m_errorMessage;
     bool m_connected = false;
+    QString m_previewText;
 };

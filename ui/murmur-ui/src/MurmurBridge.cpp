@@ -134,9 +134,12 @@ void MurmurBridge::handleLine(const QByteArray &line)
             m_vad = nextVad;
             Q_EMIT vadChanged();
         }
+    } else if (ev == QLatin1String("preview")) {
+        setPreviewText(obj.value(QStringLiteral("text")).toString());
     } else if (ev == QLatin1String("dismiss")) {
         const QString anim = obj.value(QStringLiteral("animation")).toString(QStringLiteral("fade"));
         const int chars = obj.value(QStringLiteral("chars")).toInt(0);
+        setPreviewText(QString());
         setState(QStringLiteral("idle"), m_reason);
         Q_EMIT dismissRequested(anim, chars);
     } else if (ev == QLatin1String("error")) {
@@ -144,6 +147,14 @@ void MurmurBridge::handleLine(const QByteArray &line)
         m_errorMessage = obj.value(QStringLiteral("message")).toString();
         Q_EMIT errorChanged();
         Q_EMIT errorPulseRequested(m_errorCode, m_errorMessage);
+    }
+}
+
+void MurmurBridge::setPreviewText(const QString &text)
+{
+    if (m_previewText != text) {
+        m_previewText = text;
+        Q_EMIT previewTextChanged();
     }
 }
 
@@ -156,6 +167,9 @@ void MurmurBridge::setState(const QString &state, const QString &reason)
     if (m_reason != reason) {
         m_reason = reason;
         Q_EMIT reasonChanged();
+    }
+    if (state == QLatin1String("idle") || state == QLatin1String("finalizing")) {
+        setPreviewText(QString());
     }
     if (state == QLatin1String("idle")) {
         if (!qFuzzyIsNull(m_rms)) {
@@ -175,6 +189,7 @@ void MurmurBridge::onDemoTick()
     const qreal t = m_demoStepMs / 1000.0;
 
     if (m_demoStepMs < 950) {
+        setPreviewText(QString());
         setState(QStringLiteral("listening"), QStringLiteral("hotkey"));
         m_rms = 0.04 + 0.03 * qSin(t * 4.5);
         m_vad = false;
@@ -182,6 +197,7 @@ void MurmurBridge::onDemoTick()
         Q_EMIT vadChanged();
     } else if (m_demoStepMs < 3800) {
         setState(QStringLiteral("speaking"), QStringLiteral("speech"));
+        setPreviewText(m_demoStepMs > 1400 ? QStringLiteral("testing pill draft") : QString());
         const qreal env = 0.48 + 0.34 * qSin(t * 6.2) * qCos(t * 2.7) + 0.14 * qSin(t * 14.0);
         m_rms = std::clamp(env, 0.10, 0.92);
         m_vad = true;
@@ -194,6 +210,7 @@ void MurmurBridge::onDemoTick()
         Q_EMIT rmsChanged();
         Q_EMIT vadChanged();
     } else if (m_demoStepMs >= 4350 && m_demoStepMs < 4366) {
+        setPreviewText(QString());
         setState(QStringLiteral("idle"), QStringLiteral("done"));
         Q_EMIT dismissRequested(QStringLiteral("drop"), 42);
     }

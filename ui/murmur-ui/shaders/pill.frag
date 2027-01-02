@@ -17,6 +17,9 @@ layout(std140, binding = 0) uniform buf {
     float uWidth;
     float uHeight;
     float uWidthRms;
+    float uHasDraft;
+    float uSubHalfW;
+    float uSubHalfH;
 };
 
 float smin(float a, float b, float k) {
@@ -32,20 +35,20 @@ float sdCapsule(vec2 p, float halfW, float halfH) {
     return length(q) - r;
 }
 
-float evalPillSdf(vec2 p) {
+float evalTopPillSdf(vec2 p) {
     float centerX = uWidth * 0.5;
     float baseY = 32.0 - 8.0 * uFade;
 
-    float vadBoost = uVad * 10.0 + uWidthRms * 18.0;
-    float targetHalfW = 94.0 + vadBoost;
+    float vadBoost = uVad * 5.0 + uWidthRms * 9.0;
+    float targetHalfW = 104.0 + vadBoost;
     if (uState > 2.5) {
-        targetHalfW = 82.0; // compact slightly during finalizing
+        targetHalfW = 90.0; // compact slightly during finalizing
     }
 
     float appearScale = mix(0.45, 1.0, uAppear);
     float fadeScale = 1.0 - 0.18 * uFade;
     float halfW = targetHalfW * appearScale * fadeScale;
-    float halfH = 21.0 * mix(0.70, 1.0, uAppear) * fadeScale;
+    float halfH = 22.0 * mix(0.70, 1.0, uAppear) * fadeScale;
 
     if (uDrop <= 0.001) {
         return sdCapsule(p - vec2(centerX, baseY), halfW, halfH);
@@ -77,9 +80,22 @@ float evalPillSdf(vec2 p) {
     return smin(dPill, dDrop, neckK);
 }
 
+float evalSubPillSdf(vec2 p) {
+    float centerX = uWidth * 0.5;
+    float fadeScale = 1.0 - 0.14 * uFade;
+    float halfW = mix(92.0, uSubHalfW, uHasDraft) * fadeScale;
+    float halfH = mix(12.0, uSubHalfH, uHasDraft) * fadeScale;
+    float subY = (64.0 + halfH) - 14.0 * (1.0 - uHasDraft) - 8.0 * uFade;
+    return sdCapsule(p - vec2(centerX, subY), halfW, halfH) + 48.0 * smoothstep(0.0, 0.25, uDrop);
+}
+
 void main() {
     vec2 p = qt_TexCoord0 * vec2(uWidth, uHeight);
-    float d = evalPillSdf(p);
+    float dTop = evalTopPillSdf(p);
+    float d = dTop;
+    if (uHasDraft > 0.005 && uDrop < 0.25) {
+        d = min(dTop, evalSubPillSdf(p));
+    }
 
     // Smooth AA boundary
     float shapeMask = 1.0 - smoothstep(-0.85, 0.85, d);
@@ -93,8 +109,10 @@ void main() {
 
     // SDF surface normal via central difference
     const float eps = 0.85;
-    float dx = evalPillSdf(p + vec2(eps, 0.0)) - evalPillSdf(p - vec2(eps, 0.0));
-    float dy = evalPillSdf(p + vec2(0.0, eps)) - evalPillSdf(p - vec2(0.0, eps));
+    float dx = min(evalTopPillSdf(p + vec2(eps, 0.0)), uHasDraft > 0.005 && uDrop < 0.25 ? evalSubPillSdf(p + vec2(eps, 0.0)) : 1e4)
+             - min(evalTopPillSdf(p - vec2(eps, 0.0)), uHasDraft > 0.005 && uDrop < 0.25 ? evalSubPillSdf(p - vec2(eps, 0.0)) : 1e4);
+    float dy = min(evalTopPillSdf(p + vec2(0.0, eps)), uHasDraft > 0.005 && uDrop < 0.25 ? evalSubPillSdf(p + vec2(0.0, eps)) : 1e4)
+             - min(evalTopPillSdf(p - vec2(0.0, eps)), uHasDraft > 0.005 && uDrop < 0.25 ? evalSubPillSdf(p - vec2(0.0, eps)) : 1e4);
     vec2 n = normalize(vec2(dx, dy) + vec2(1e-5));
 
     float depth = max(0.0, -d);
@@ -115,12 +133,13 @@ void main() {
     vec3 glassTint = mix(vec3(0.84, 0.93, 1.0), vec3(0.90, 0.95, 1.0), keySpec);
     vec3 rimColor = rimChroma * (0.42 + 0.65 * keySpec + 0.28 * bounceSpec);
 
-    // Subtle curved top inner reflection arc
+    // Confine top sheen and organic audio wave strictly to the top pill
+    float inTop = smoothstep(2.0, -2.0, dTop);
     vec2 rel = p - vec2(uWidth * 0.5, 32.0 - 8.0 * uFade);
-    float topSheen = exp(-pow((rel.y + 13.5) * 0.28, 2.0)) * smoothstep(95.0, 15.0, abs(rel.x)) * (1.0 - smoothstep(0.0, 0.35, uDrop));
+    float topSheen = exp(-pow((rel.y + 13.5) * 0.28, 2.0)) * smoothstep(95.0, 15.0, abs(rel.x)) * (1.0 - smoothstep(0.0, 0.35, uDrop)) * inTop;
 
-    // Audio-reactive organic liquid wave inside the pill (suppressed as droplet detaches)
-    float waveVis = (1.0 - smoothstep(0.0, 0.35, uDrop)) * smoothstep(0.2, 0.8, uAppear);
+    // Audio-reactive organic liquid wave inside the top pill (pure, never dimmed)
+    float waveVis = (1.0 - smoothstep(0.0, 0.35, uDrop)) * smoothstep(0.2, 0.8, uAppear) * inTop;
     float normX = rel.x / 92.0;
     float env = exp(-normX * normX * 2.1);
 
